@@ -1,0 +1,17 @@
+{
+  "model": "qwen3:4b-instruct",
+  "captured_at": "2026-12-03T06:36:41.519026+00:00",
+  "engine": "ollama",
+  "prompt_tokens": 115,
+  "pp_tok_s": 468.42795578040096,
+  "generated_tokens": 128,
+  "tg_tok_s": 135.2988307221364,
+  "load_s": 0.551616666,
+  "wall_s": 1.7558178901672363,
+  "options": {
+    "num_predict": 128,
+    "temperature": 0.0,
+    "seed": 42,
+    "num_ctx": 4096
+  }
+}

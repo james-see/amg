@@ -1,0 +1,1 @@
+Fetching 9 files:   0%|          | 0/9 [00:00<?, ?it/s]Fetching 9 files:  11%|█         | 1/9 [00:00<00:01,  5.30it/s]Fetching 9 files:  33%|███▎      | 3/9 [00:00<00:00, 11.51it/s]Fetching 9 files:  67%|██████▋   | 6/9 [00:00<00:00, 16.11it/s]Fetching 9 files:  89%|████████▉ | 8/9 [00:01<00:00,  5.77it/s]

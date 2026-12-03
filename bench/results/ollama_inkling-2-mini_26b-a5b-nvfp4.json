@@ -1,0 +1,17 @@
+{
+  "model": "inkling-2-mini:26b-a5b-nvfp4",
+  "captured_at": "2026-12-03T06:37:07.556963+00:00",
+  "engine": "ollama",
+  "prompt_tokens": 123,
+  "pp_tok_s": 40.16408116484088,
+  "generated_tokens": 128,
+  "tg_tok_s": 18.378070654349052,
+  "load_s": 4.732977625,
+  "wall_s": 14.76884913444519,
+  "options": {
+    "num_predict": 128,
+    "temperature": 0.0,
+    "seed": 42,
+    "num_ctx": 4096
+  }
+}
