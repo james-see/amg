@@ -1,0 +1,9 @@
+build/
+.DS_Store
+*.gguf
+*.metallib
+*.air
+xcuserdata/
+.vscode/
+.idea/
+cmake-build-*/
