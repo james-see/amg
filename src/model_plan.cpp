@@ -63,8 +63,9 @@ ModelPlan plan_arena(const ModelHyperparams &hp, uint64_t raw_tensor_bytes,
 
   uint64_t kv_exact = 0;
   if (hp.valid) {
-    /* K + V per token per layer, fp16 until Q8-KV lands (P2). */
-    kv_exact = 2ull * hp.block_count * hp.head_count_kv * hp.head_dim() * 2ull * max_context;
+    /* K + V per token per layer. v0 stores the cache in fp32; P2 moves it
+     * to fp16 (halving this) and later Q8-KV. */
+    kv_exact = 2ull * hp.block_count * hp.head_count_kv * hp.head_dim() * 4ull * max_context;
   }
   uint64_t kv = align(std::max<uint64_t>(kv_exact, 1));
 

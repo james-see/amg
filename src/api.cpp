@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "amg_metallib.h" /* generated: amg::embedded::metallib */
+#include "forward.hpp"
 #include "gguf.hpp"
 #include "metal.hpp"
 #include "model.hpp"
@@ -33,8 +34,15 @@ struct amg_model {
   amg::ModelHyperparams hp;
   amg::ModelPlan plan;
   amg::ModelGraph graph;
+  amg::ForwardLayout fwd;
   std::unique_ptr<amg::MetalContext> metal;
   amg_model_info info{};
+  /* pending step (v0: execute records, synchronize runs it synchronously;
+   * true async encoding arrives with P4) */
+  bool pending = false;
+  amg_step_kind pending_kind = AMG_STEP_DECODE;
+  std::vector<int32_t> pending_tokens;
+  uint32_t pending_pos = 0;
 };
 
 const char *amg_status_string(amg_status s) {
@@ -205,6 +213,22 @@ amg_model *amg_init(const amg_config *cfg, amg_status *status_out) {
     return nullptr;
   }
 
+  /* Load + compile every pipeline the forward pass needs, up front. */
+  static const char *kForwardKernels[] = {
+      "amg_rmsnorm_multi_f32", "amg_rope_neox_f32", "amg_attn_gqa_simple_f32",
+      "amg_add_f32",           "amg_swiglu_f32",
+      "amg_gemv_q8_0",         "amg_gemv_q4_k",     "amg_gemv_q6_k",
+      "amg_dequant_q8_0",      "amg_dequant_q4_k",  "amg_dequant_q6_k",
+  };
+  for (const char *k : kForwardKernels) {
+    if (!m->metal->kernel_load(k, &err)) {
+      std::fprintf(stderr, "amg: %s\n", err.c_str());
+      set(AMG_ERR_METAL);
+      delete m;
+      return nullptr;
+    }
+  }
+
   std::vector<amg::ArenaRegionSpec> regs;
   regs.reserve(m->plan.regions.size());
   for (const auto &r : m->plan.regions) {
@@ -234,22 +258,55 @@ amg_model *amg_init(const amg_config *cfg, amg_status *status_out) {
                (unsigned long long)m->graph.n_tensors(),
                double(copied) / (1024.0 * 1024 * 1024), repack_ms, gbps);
 
+  /* Forward layout (activation slots + KV cache geometry). */
+  if (!m->fwd.build(m->hp, m->plan, max_ctx)) {
+    std::fprintf(stderr, "amg: activation layout exceeds the planned region\n");
+    set(AMG_ERR_OUT_OF_MEMORY);
+    delete m;
+    return nullptr;
+  }
+
   fill_info(&m->info, m->gguf, m->hp, m->plan, true);
   set(AMG_OK);
   return m;
 }
 
-amg_status amg_execute(AMG_MAYBE_UNUSED amg_model *m, AMG_MAYBE_UNUSED const amg_step *step) {
-  return AMG_ERR_NOT_IMPLEMENTED; /* P1: dense end-to-end decode */
+amg_status amg_execute(amg_model *m, const amg_step *step) {
+  if (!m || !step || !step->tokens || step->n_tokens == 0) {
+    return AMG_ERR_INVALID_ARG;
+  }
+  if (uint64_t(step->start_pos) + step->n_tokens > m->fwd.max_ctx) {
+    return AMG_ERR_INVALID_ARG; /* beyond planned KV capacity */
+  }
+  m->pending_kind = step->kind;
+  m->pending_tokens.assign(step->tokens, step->tokens + step->n_tokens);
+  m->pending_pos = step->start_pos;
+  m->pending = true;
+  return AMG_OK;
 }
 
-amg_status amg_synchronize(AMG_MAYBE_UNUSED amg_model *m, amg_result *out) {
+amg_status amg_synchronize(amg_model *m, amg_result *out) {
+  if (!m) return AMG_ERR_INVALID_ARG;
+  if (!m->pending) return AMG_ERR_INVALID_ARG;
+
+  uint8_t *arena = static_cast<uint8_t *>(m->metal->arena_ptr());
+  const uint64_t arena_id = m->metal->arena_buffer_id();
+  std::string err;
+  for (uint32_t i = 0; i < m->pending_tokens.size(); ++i) {
+    if (!amg::forward_once(m->graph, m->hp, *m->metal, arena, arena_id, m->fwd,
+                           uint32_t(m->pending_tokens[i]), m->pending_pos + i,
+                           &err)) {
+      std::fprintf(stderr, "amg: forward: %s\n", err.c_str());
+      return AMG_ERR_METAL;
+    }
+  }
+  m->pending = false;
   if (out) {
-    out->logits = nullptr;
-    out->n_logits = 0;
+    out->logits = reinterpret_cast<float *>(arena + m->fwd.act_base + m->fwd.logits);
+    out->n_logits = 1;
     out->n_accepted = 0;
   }
-  return AMG_ERR_NOT_IMPLEMENTED; /* P1 */
+  return AMG_OK;
 }
 
 void amg_free(amg_model *m) { delete m; }

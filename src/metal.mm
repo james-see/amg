@@ -124,6 +124,8 @@ bool MetalContext::arena_create(uint64_t bytes, std::string *error) {
       return false;
     }
     impl_->arena_bytes = bytes;
+    /* Register the arena under its reserved id for kernel_run_1d binding. */
+    impl_->buffers[kArenaBufferId] = impl_->arena;
   }
   return true;
 }

@@ -16,9 +16,11 @@
 
 #include "amg/amg.h"
 #include "amg_metallib.h"
+#include "forward.hpp"
 #include "gguf.hpp"
 #include "gguf_writer.hpp"
 #include "metal.hpp"
+#include "model.hpp"
 #include "model_plan.hpp"
 #include "tokenizer.hpp"
 
@@ -36,7 +38,8 @@ static void usage() {
       "                                            arena, repack + verify\n"
       "  amg tokenize <file.gguf> [--json] [--pre] <text>\n"
       "                                            BPE tokenization debug\n"
-      "  amg chat                                 (arrives in P1)\n"
+      "  amg chat <file.gguf> --prompt \"...\" [--max-tokens N]\n"
+      "                  [--max-ctx N] [--quiet]   greedy generation\n"
       "  amg version\n");
 }
 
@@ -379,6 +382,295 @@ static int cmd_tokenize(const char *path, bool json_out, bool show_pre,
   return 0;
 }
 
+static int cmd_chat(const char *path, const char *prompt, uint32_t max_tokens,
+                    uint32_t max_ctx, bool quiet) {
+  /* Tokenizer is CLI-owned (the engine speaks token ids). */
+  std::string err;
+  amg::GgufFile f = amg::gguf_parse(path, &err);
+  if (!f.version()) {
+    std::fprintf(stderr, "amg chat: %s\n", err.c_str());
+    return 1;
+  }
+  amg::Tokenizer tok;
+  if (!tok.build(f, &err)) {
+    std::fprintf(stderr, "amg chat: %s\n", err.c_str());
+    return 1;
+  }
+
+  amg_config cfg{};
+  cfg.model_path = path;
+  cfg.max_context_tokens = max_ctx;
+  amg_status st = AMG_OK;
+  amg_model *m = amg_init(&cfg, &st);
+  if (!m) {
+    std::fprintf(stderr, "amg chat: %s\n", amg_status_string(st));
+    return 1;
+  }
+
+  /* Qwen3 chat template + encode */
+  const std::string text =
+      std::string("<|im_start|>user\n") + prompt +
+      "<|im_end|>\n<|im_start|>assistant\n";
+  std::vector<int32_t> ids = tok.encode(text);
+  if (!quiet) {
+    std::fprintf(stderr, "prompt: %zu tokens\n", ids.size());
+  }
+
+  /* Prefill */
+  amg_result res{};
+  {
+    amg_step step{AMG_STEP_PREFILL, ids.data(), uint32_t(ids.size()), 0};
+    if (amg_execute(m, &step) != AMG_OK ||
+        amg_synchronize(m, &res) != AMG_OK) {
+      std::fprintf(stderr, "amg chat: prefill failed\n");
+      amg_free(m);
+      return 1;
+    }
+  }
+
+  const uint32_t vocab = tok.vocab_size();
+  auto argmax = [&](const float *lg) -> int32_t {
+    int32_t best = 0;
+    float bv = lg[0];
+    for (uint32_t i = 1; i < vocab; ++i) {
+      if (lg[i] > bv) {
+        bv = lg[i];
+        best = int32_t(i);
+      }
+    }
+    return best;
+  };
+
+  const int32_t eos = tok.eos_id();
+  int32_t next = argmax(res.logits);
+  uint32_t pos = uint32_t(ids.size());
+  uint32_t generated = 0;
+
+  const auto t0 = std::chrono::steady_clock::now();
+  std::string out_text;
+  while (generated < max_tokens && next != eos) {
+    out_text += tok.decode({next});
+    if (!quiet) {
+      std::printf("%s", tok.decode({next}).c_str());
+      std::fflush(stdout);
+    }
+    ++generated;
+    amg_step step{AMG_STEP_DECODE, &next, 1, pos};
+    if (amg_execute(m, &step) != AMG_OK || amg_synchronize(m, &res) != AMG_OK) {
+      std::fprintf(stderr, "amg chat: decode failed at pos %u\n", pos);
+      amg_free(m);
+      return 1;
+    }
+    ++pos;
+    next = argmax(res.logits);
+  }
+  const auto t1 = std::chrono::steady_clock::now();
+  const double secs = std::chrono::duration<double>(t1 - t0).count();
+
+  if (quiet) {
+    std::printf("%s\n", out_text.c_str());
+  } else {
+    std::printf("\n");
+    std::fprintf(stderr, "\n[generated %u tokens in %.2fs -> %.1f tok/s]\n",
+                 generated, secs, generated > 0 ? generated / secs : 0.0);
+  }
+  amg_free(m);
+  return 0;
+}
+
+static int cmd_fwdcmp(const char *path, const char *ptext, uint32_t gen_tokens) {
+  /* gen mode: CPU greedy generation (for semantic experiments) */
+  std::string err;
+  amg::GgufFile f = amg::gguf_parse(path, &err);
+  if (!f.version()) {
+    std::fprintf(stderr, "amg fwdcmp: %s\n", err.c_str());
+    return 1;
+  }
+  amg::ModelHyperparams hp = amg::extract_hyperparams(f);
+  amg::ModelGraph g;
+  if (!g.build(f, hp, &err)) {
+    std::fprintf(stderr, "amg fwdcmp: %s\n", err.c_str());
+    return 1;
+  }
+  amg::Tokenizer tok;
+  if (!tok.build(f, &err)) {
+    std::fprintf(stderr, "amg fwdcmp: %s\n", err.c_str());
+    return 1;
+  }
+  const uint32_t max_ctx = 512;
+  amg::ModelPlan plan = amg::plan_arena(hp, g.weights_bytes(), max_ctx);
+  amg::MetalContext ctx;
+  if (!ctx.create(&err) || !ctx.arena_create(plan.total, &err)) {
+    std::fprintf(stderr, "amg fwdcmp: %s\n", err.c_str());
+    return 1;
+  }
+  uint8_t *arena = static_cast<uint8_t *>(ctx.arena_ptr());
+  if (g.repack(arena + plan.regions[0].offset, &err) == 0) return 1;
+  amg::ForwardLayout L;
+  if (!L.build(hp, plan, max_ctx)) return 1;
+
+  const std::string text =
+      std::string("<|im_start|>user\n") + ptext + "<|im_end|>\n<|im_start|>assistant\n";
+  std::vector<int32_t> ids = tok.encode(text);
+  for (uint32_t p = 0; p < ids.size(); ++p) {
+    if (!amg::forward_cpu(g, hp, arena, L, uint32_t(ids[p]), p, &err, nullptr)) {
+      std::fprintf(stderr, "amg fwdcmp: cpu: %s\n", err.c_str());
+      return 1;
+    }
+  }
+  const uint32_t vocab = hp.vocab_size;
+  int32_t next = amg::greedy_argmax(arena, L, vocab);
+  if (getenv("AMG_DUMP_TOPK")) {
+    const float *lg =
+        reinterpret_cast<const float *>(arena + L.act_base + L.logits);
+    std::vector<std::pair<float, int32_t>> all;
+    for (uint32_t i = 0; i < vocab; ++i) all.push_back({lg[i], int32_t(i)});
+    std::partial_sort(all.begin(), all.begin() + 20, all.end(),
+                      [](auto &a, auto &b) { return a.first > b.first; });
+    for (int i = 0; i < 20; ++i) {
+      std::fprintf(stderr, "top%-3d id=%-7d logit=%-12.6f [%s]\n", i + 1,
+                   all[i].second, double(all[i].first),
+                   tok.token_text(all[i].second).c_str());
+    }
+  }
+  uint32_t pos = uint32_t(ids.size());
+  std::string out;
+  for (uint32_t n = 0; n < gen_tokens && next != tok.eos_id(); ++n) {
+    out += tok.decode({next});
+    if (!amg::forward_cpu(g, hp, arena, L, uint32_t(next), pos, &err, nullptr)) {
+      std::fprintf(stderr, "amg fwdcmp: cpu: %s\n", err.c_str());
+      return 1;
+    }
+    ++pos;
+    next = amg::greedy_argmax(arena, L, vocab);
+  }
+  std::printf("%s\n", out.c_str());
+  return 0;
+}
+
+static int cmd_fwdcmp_full(const char *path, const char *ptext) {
+  std::string err;
+  amg::GgufFile f = amg::gguf_parse(path, &err);
+  if (!f.version()) {
+    std::fprintf(stderr, "amg fwdcmp: %s\n", err.c_str());
+    return 1;
+  }
+  amg::ModelHyperparams hp = amg::extract_hyperparams(f);
+  amg::ModelGraph g;
+  if (!g.build(f, hp, &err)) {
+    std::fprintf(stderr, "amg fwdcmp: %s\n", err.c_str());
+    return 1;
+  }
+  amg::Tokenizer tok;
+  if (!tok.build(f, &err)) {
+    std::fprintf(stderr, "amg fwdcmp: %s\n", err.c_str());
+    return 1;
+  }
+  const uint32_t max_ctx = 256;
+  amg::ModelPlan plan = amg::plan_arena(hp, g.weights_bytes(), max_ctx);
+  amg::MetalContext ctx;
+  if (!ctx.create(&err) || !ctx.metallib_load(amg::embedded::metallib,
+                                              amg::embedded::metallib_len, &err)) {
+    std::fprintf(stderr, "amg fwdcmp: %s\n", err.c_str());
+    return 1;
+  }
+  const char *kernels[] = {
+      "amg_rmsnorm_multi_f32", "amg_rope_neox_f32", "amg_attn_gqa_simple_f32",
+      "amg_add_f32",           "amg_swiglu_f32",     "amg_gemv_q8_0",
+      "amg_gemv_q4_k",         "amg_gemv_q6_k",     "amg_dequant_q8_0",
+      "amg_dequant_q4_k",      "amg_dequant_q6_k",
+  };
+  for (const char *k : kernels) {
+    if (!ctx.kernel_load(k, &err)) {
+      std::fprintf(stderr, "amg fwdcmp: %s\n", err.c_str());
+      return 1;
+    }
+  }
+  if (!ctx.arena_create(plan.total, &err)) {
+    std::fprintf(stderr, "amg fwdcmp: %s\n", err.c_str());
+    return 1;
+  }
+  std::vector<amg::ArenaRegionSpec> regs;
+  for (const auto &r : plan.regions) regs.push_back({r.name, r.offset, r.bytes});
+  ctx.arena_set_regions(std::move(regs));
+  uint8_t *arena = static_cast<uint8_t *>(ctx.arena_ptr());
+  if (g.repack(arena + plan.regions[0].offset, &err) == 0) {
+    std::fprintf(stderr, "amg fwdcmp: repack failed\n");
+    return 1;
+  }
+  amg::ForwardLayout L;
+  if (!L.build(hp, plan, max_ctx)) {
+    std::fprintf(stderr, "amg fwdcmp: layout failed\n");
+    return 1;
+  }
+
+  const std::string text =
+      std::string("<|im_start|>user\n") + ptext + "<|im_end|>\n<|im_start|>assistant\n";
+  std::vector<int32_t> ids = tok.encode(text);
+  if (ids.size() > 32) ids.resize(32);
+  const uint32_t last = uint32_t(ids.size() - 1);
+
+  /* CPU pass (snapshots the final position after each layer). */
+  std::vector<std::vector<float>> snap_cpu;
+  for (uint32_t p = 0; p <= last; ++p) {
+    if (!amg::forward_cpu(g, hp, arena, L, uint32_t(ids[p]), p, &err,
+                          p == last ? &snap_cpu : nullptr)) {
+      std::fprintf(stderr, "amg fwdcmp: cpu: %s\n", err.c_str());
+      return 1;
+    }
+  }
+  const uint32_t vocab = hp.vocab_size;
+  std::vector<float> cpu_logits(
+      reinterpret_cast<const float *>(arena + L.act_base + L.logits),
+      reinterpret_cast<const float *>(arena + L.act_base + L.logits) + vocab);
+  auto argmax_of = [&](const std::vector<float> &v) {
+    int32_t best = 0;
+    float bv = v[0];
+    for (uint32_t i = 1; i < v.size(); ++i) {
+      if (v[i] > bv) {
+        bv = v[i];
+        best = int32_t(i);
+      }
+    }
+    return best;
+  };
+  const int32_t cpu_top = argmax_of(cpu_logits);
+
+  /* GPU pass on the same arena state. */
+  std::vector<std::vector<float>> snap_gpu;
+  for (uint32_t p = 0; p <= last; ++p) {
+    if (!amg::forward_once(g, hp, ctx, arena, ctx.arena_buffer_id(), L,
+                           uint32_t(ids[p]), p, &err,
+                           p == last ? &snap_gpu : nullptr)) {
+      std::fprintf(stderr, "amg fwdcmp: gpu: %s\n", err.c_str());
+      return 1;
+    }
+  }
+  const int32_t gpu_top = amg::greedy_argmax(arena, L, vocab);
+
+  std::printf("cpu argmax: %d [%s]  gpu argmax: %d [%s]\n", cpu_top,
+              tok.token_text(cpu_top).c_str(), gpu_top,
+              tok.token_text(gpu_top).c_str());
+  int first_bad = -1;
+  for (size_t l = 0; l < snap_cpu.size(); ++l) {
+    double worst = 0.0;
+    for (size_t i = 0; i < snap_cpu[l].size(); ++i) {
+      const double denom = std::max(1.0, std::fabs(double(snap_cpu[l][i])));
+      const double e = std::fabs(double(snap_cpu[l][i]) - double(snap_gpu[l][i])) / denom;
+      if (e > worst) worst = e;
+    }
+    std::printf("layer %2zu: max rel err %.3g%s\n", l, worst,
+                worst > 1e-2 ? "  <-- DIVERGENT" : "");
+    if (worst > 1e-2 && first_bad < 0) first_bad = int(l);
+  }
+  if (first_bad >= 0) {
+    std::printf("first divergent layer: %d\n", first_bad);
+    return 1;
+  }
+  std::printf("all layers match\n");
+  return 0;
+}
+
 int main(int argc, char **argv) {
   if (argc < 2) {
     usage();
@@ -421,9 +713,42 @@ int main(int argc, char **argv) {
     }
     return cmd_tokenize(path, json_out, show_pre, text);
   }
-  if (cmd == "chat") {
-    std::printf("amg chat: arrives in P1 (dense end-to-end)\n");
-    return 2;
+  if (cmd == "fwdcmp" && argc >= 3) {
+    const char *prompt = "Say hello.";
+    uint32_t gen_tokens = 0;
+    for (int a = 3; a < argc; ++a) {
+      const std::string opt = argv[a];
+      if (opt == "--prompt" && a + 1 < argc) prompt = argv[++a];
+      else if (opt == "--gen" && a + 1 < argc) {
+        gen_tokens = uint32_t(std::strtoul(argv[++a], nullptr, 10));
+      }
+    }
+    if (gen_tokens > 0) return cmd_fwdcmp(argv[2], prompt, gen_tokens);
+    return cmd_fwdcmp_full(argv[2], prompt);
+  }
+  if (cmd == "chat" && argc >= 3) {
+    const char *path = argv[2];
+    const char *prompt = nullptr;
+    uint32_t max_tokens = 128, max_ctx = 2048;
+    bool quiet = false;
+    for (int a = 3; a < argc; ++a) {
+      const std::string opt = argv[a];
+      if (opt == "--prompt" && a + 1 < argc) prompt = argv[++a];
+      else if (opt == "--max-tokens" && a + 1 < argc)
+        max_tokens = uint32_t(std::strtoul(argv[++a], nullptr, 10));
+      else if (opt == "--max-ctx" && a + 1 < argc)
+        max_ctx = uint32_t(std::strtoul(argv[++a], nullptr, 10));
+      else if (opt == "--quiet") quiet = true;
+      else {
+        std::fprintf(stderr, "amg chat: unknown option '%s'\n", opt.c_str());
+        return 2;
+      }
+    }
+    if (!prompt) {
+      std::fprintf(stderr, "amg chat: --prompt is required (REPL arrives later)\n");
+      return 2;
+    }
+    return cmd_chat(path, prompt, max_tokens, max_ctx, quiet);
   }
   if (cmd == "version") {
     std::printf("amg 0.1.0 (P0)\n");

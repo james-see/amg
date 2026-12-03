@@ -77,6 +77,7 @@ int main() {
       "amg_dequant_q8_0", "amg_dequant_q4_k", "amg_dequant_q6_k",
       "amg_gemv_q8_0", "amg_gemv_q4_k", "amg_gemv_q6_k",
       "amg_rmsnorm_f32", "amg_rope_neox_f32", "amg_swiglu_f32",
+      "amg_add_f32", "amg_rmsnorm_multi_f32", "amg_attn_gqa_simple_f32",
   };
   for (const char *k : kernels) CHECK(ctx.kernel_load(k, &err));
 
@@ -224,6 +225,161 @@ int main() {
     ctx.buffer_release(gb);
     ctx.buffer_release(ub);
     ctx.buffer_release(yb);
+  }
+
+  /* ---- rmsnorm_multi (main norm + per-head norm) ---------------------- */
+  {
+    const float eps = 1e-6f;
+    const uint32_t n = 2560, one = 1;
+    const auto x = random_floats(n, -1.0f, 1.0f);
+    const auto w = random_floats(n, 0.5f, 1.5f);
+    std::vector<float> ref(n), got(n, 0);
+    double ss = 0;
+    for (uint32_t i = 0; i < n; ++i) ss += double(x[i]) * double(x[i]);
+    const float inv = float(1.0 / std::sqrt(ss / n + eps));
+    for (uint32_t i = 0; i < n; ++i) ref[i] = x[i] * inv * w[i];
+    const uint64_t xb = ctx.buffer_create(n * 4, x.data(), &err);
+    const uint64_t wb = ctx.buffer_create(n * 4, w.data(), &err);
+    const uint64_t yb = ctx.buffer_create(n * 4, nullptr, &err);
+    CHECK(run("amg_rmsnorm_multi_f32", {xb, wb, yb},
+              {{&n, 4}, {&one, 4}, {&eps, 4}, {&n, 4}}, 128, 128));
+    std::memcpy(got.data(), ctx.buffer_contents(yb), n * 4);
+    close_enough(got.data(), ref.data(), n, 1e-4, "rmsnorm_multi_main");
+    ctx.buffer_release(xb); ctx.buffer_release(wb); ctx.buffer_release(yb);
+
+    const uint32_t hn = 128, nvec = 8;
+    const auto hq = random_floats(hn * nvec, -1.0f, 1.0f);
+    const auto hw = random_floats(hn, 0.5f, 1.5f);
+    std::vector<float> href(hn * nvec), hgot(hn * nvec, 0);
+    for (uint32_t v = 0; v < nvec; ++v) {
+      double vss = 0;
+      for (uint32_t i = 0; i < hn; ++i) {
+        const float xi = hq[v * hn + i];
+        vss += double(xi) * double(xi);
+      }
+      const float vinv = float(1.0 / std::sqrt(vss / hn + eps));
+      for (uint32_t i = 0; i < hn; ++i) {
+        href[v * hn + i] = hq[v * hn + i] * vinv * hw[i];
+      }
+    }
+    const uint64_t hb = ctx.buffer_create(hn * nvec * 4, hq.data(), &err);
+    const uint64_t hwb = ctx.buffer_create(hn * 4, hw.data(), &err);
+    const uint64_t hyb = ctx.buffer_create(hn * nvec * 4, nullptr, &err);
+    CHECK(run("amg_rmsnorm_multi_f32", {hb, hwb, hyb},
+              {{&hn, 4}, {&nvec, 4}, {&eps, 4}, {&hn, 4}}, uint64_t(nvec) * 128,
+              128));
+    std::memcpy(hgot.data(), ctx.buffer_contents(hyb), hn * nvec * 4);
+    close_enough(hgot.data(), href.data(), hn * nvec, 1e-4, "rmsnorm_multi_heads");
+    ctx.buffer_release(hb); ctx.buffer_release(hwb); ctx.buffer_release(hyb);
+  }
+
+  /* ---- GQA attention --------------------------------------------------- */
+  {
+    const uint32_t nq = 8, nkv = 2, hd = 16, npos = 7;
+    const float scale = 1.0f / std::sqrt(float(hd));
+    const auto q = random_floats(nq * hd, -1.0f, 1.0f);
+    const auto kc = random_floats(npos * nkv * hd, -1.0f, 1.0f);
+    const auto vc = random_floats(npos * nkv * hd, -1.0f, 1.0f);
+    std::vector<float> ref(nq * hd), got(nq * hd, 0);
+    const uint32_t row = nkv * hd;
+    for (uint32_t h = 0; h < nq; ++h) {
+      const uint32_t kvh = h * nkv / nq;
+      std::vector<float> s(npos);
+      float m = -1e30f;
+      for (uint32_t j = 0; j < npos; ++j) {
+        float d = 0;
+        for (uint32_t i = 0; i < hd; ++i) {
+          d += q[h * hd + i] * kc[j * row + kvh * hd + i];
+        }
+        s[j] = d * scale;
+        if (s[j] > m) m = s[j];
+      }
+      float den = 0;
+      for (uint32_t j = 0; j < npos; ++j) {
+        s[j] = std::exp(s[j] - m);
+        den += s[j];
+      }
+      for (uint32_t i = 0; i < hd; ++i) ref[h * hd + i] = 0;
+      for (uint32_t j = 0; j < npos; ++j) {
+        for (uint32_t i = 0; i < hd; ++i) {
+          ref[h * hd + i] += s[j] * vc[j * row + kvh * hd + i];
+        }
+      }
+      for (uint32_t i = 0; i < hd; ++i) ref[h * hd + i] /= den;
+    }
+    const uint64_t qb = ctx.buffer_create(q.size() * 4, q.data(), &err);
+    const uint64_t kb = ctx.buffer_create(kc.size() * 4, kc.data(), &err);
+    const uint64_t vb = ctx.buffer_create(vc.size() * 4, vc.data(), &err);
+    const uint64_t ob = ctx.buffer_create(nq * hd * 4, nullptr, &err);
+    const uint32_t cfg[2] = {nq, nkv}, dims[2] = {hd, npos};
+    CHECK(run("amg_attn_gqa_simple_f32", {qb, kb, vb, ob},
+              {{cfg, 8}, {dims, 8}, {&scale, 4}}, nq, nq));
+    std::memcpy(got.data(), ctx.buffer_contents(ob), nq * hd * 4);
+    close_enough(got.data(), ref.data(), nq * hd, 1e-4, "attn_gqa_simple");
+    ctx.buffer_release(qb); ctx.buffer_release(kb); ctx.buffer_release(vb);
+    ctx.buffer_release(ob);
+  }
+
+  /* ---- arena-offset binding replica: one big buffer + offsets --------- */
+  {
+    const uint32_t n = 2560, one = 1;
+    const float eps = 1e-6f;
+    const auto x = random_floats(n, -1.0f, 1.0f);
+    const auto w = random_floats(n, 0.5f, 1.5f);
+    std::vector<float> ref(n), got(n, 0);
+    double ss = 0;
+    for (uint32_t i = 0; i < n; ++i) ss += double(x[i]) * double(x[i]);
+    const float inv = float(1.0 / std::sqrt(ss / n + eps));
+    for (uint32_t i = 0; i < n; ++i) ref[i] = x[i] * inv * w[i];
+
+    /* x at 4096, w at 16384, y at 32768 inside one 64 KiB buffer */
+    const uint64_t xo = 4096, wo = 16384, yo = 32768;
+    std::vector<uint8_t> blob(64 * 1024, 0);
+    std::memcpy(blob.data() + xo, x.data(), n * 4);
+    std::memcpy(blob.data() + wo, w.data(), n * 4);
+    const uint64_t bb = ctx.buffer_create(blob.size(), blob.data(), &err);
+    CHECK(bb != 0);
+    CHECK(ctx.kernel_run_1d("amg_rmsnorm_multi_f32", {bb, bb, bb},
+                            {xo, wo, yo},
+                            {{&n, 4}, {&one, 4}, {&eps, 4}, {&n, 4}}, 128, 128,
+                            &err));
+    std::memcpy(got.data(),
+                static_cast<const uint8_t *>(ctx.buffer_contents(bb)) + yo, n * 4);
+    close_enough(got.data(), ref.data(), n, 1e-4, "rmsnorm_multi_offsets");
+    ctx.buffer_release(bb);
+  }
+
+  /* ---- big-offset binding replica (> 2^31, like the real arena) -------- */
+  {
+    const uint32_t n = 2560, one = 1;
+    const float eps = 1e-6f;
+    const auto x = random_floats(n, -1.0f, 1.0f);
+    const auto w = random_floats(n, 0.5f, 1.5f);
+    std::vector<float> ref(n), got(n, 0);
+    double ss = 0;
+    for (uint32_t i = 0; i < n; ++i) ss += double(x[i]) * double(x[i]);
+    const float inv = float(1.0 / std::sqrt(ss / n + eps));
+    for (uint32_t i = 0; i < n; ++i) ref[i] = x[i] * inv * w[i];
+
+    /* 4 GiB buffer: x at 2^31 + 1 MiB, w at 2 GiB, y at 3 GiB */
+    const uint64_t buf_bytes = uint64_t(4) << 30;
+    const uint64_t xo = (uint64_t(1) << 31) + (1 << 20);
+    const uint64_t wo = uint64_t(2) << 30;
+    const uint64_t yo = uint64_t(3) << 30;
+    const uint64_t bb = ctx.buffer_create(buf_bytes, nullptr, &err);
+    CHECK(bb != 0);
+    if (bb) {
+      uint8_t *base = static_cast<uint8_t *>(ctx.buffer_contents(bb));
+      std::memcpy(base + xo, x.data(), n * 4);
+      std::memcpy(base + wo, w.data(), n * 4);
+      CHECK(ctx.kernel_run_1d("amg_rmsnorm_multi_f32", {bb, bb, bb},
+                              {xo, wo, yo},
+                              {{&n, 4}, {&one, 4}, {&eps, 4}, {&n, 4}}, 128,
+                              128, &err));
+      std::memcpy(got.data(), base + yo, n * 4);
+      close_enough(got.data(), ref.data(), n, 1e-4, "rmsnorm_multi_bigoffsets");
+      ctx.buffer_release(bb);
+    }
   }
 
   if (g_failures) {

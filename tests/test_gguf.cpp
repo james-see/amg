@@ -151,8 +151,8 @@ int main() {
   CHECK(plan.regions[1].name == "kv_cache");
   CHECK(plan.regions[2].name == "activations");
   CHECK(plan.regions[3].name == "constants");
-  /* kv = 2 * 48 layers * 4 kv_heads * 128 dim * 2 bytes * 1024 tokens */
-  CHECK(plan.kv_bytes == 2ull * 48 * 4 * 128 * 2 * 1024);
+  /* kv = 2 (K+V) * 48 layers * 4 kv_heads * 128 dim * 4 bytes (fp32 v0) * 1024 */
+  CHECK(plan.kv_bytes == 2ull * 48 * 4 * 128 * 4 * 1024);
   for (const auto &r : plan.regions) {
     CHECK(r.offset % (64 * 1024) == 0);
     CHECK(r.bytes % (64 * 1024) == 0);

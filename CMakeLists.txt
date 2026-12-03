@@ -56,6 +56,7 @@ add_custom_command(
 add_library(amg_core STATIC
   src/api.cpp
   src/dequant.cpp
+  src/forward.cpp
   src/gguf.cpp
   src/model.cpp
   src/model_plan.cpp

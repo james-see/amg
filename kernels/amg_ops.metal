@@ -24,7 +24,10 @@ inline float h2f(const device uint8_t *p) {
     const uint frac = u & 0x3FFu;
     if (exp == 0) {
         if (frac == 0) return sign ? -0.0f : 0.0f;
-        int e = -1;
+        /* subnormal: value = frac * 2^-24. Normalize (e starts at 1:
+         * after s shifts e = 1 - s and the fp32 exp field = 112 + e
+         * = 113 - s, matching (1 + r/1024) * 2^(-14 - s)). */
+        int e = 1;
         uint f = frac;
         do {
             f <<= 1;
@@ -284,4 +287,104 @@ kernel void amg_swiglu_f32(const device float *g [[buffer(0)]],
         const float gv = g[t];
         y[t] = u[t] * (gv / (1.0f + exp(-gv)));
     }
+}
+
+/* ---- P1.4: residual add, batched rmsnorm, GQA attention ---------------- */
+
+kernel void amg_add_f32(const device float *a [[buffer(0)]],
+                        const device float *b [[buffer(1)]],
+                        device float *y [[buffer(2)]],
+                        constant uint32_t &n [[buffer(3)]],
+                        uint t [[thread_position_in_grid]]) {
+    if (t < n) y[t] = a[t] + b[t];
+}
+
+/* One threadgroup per vector; every vector shares the same weight vector
+ * (main norms with n_vec == 1, and Qwen3 QK-norm where a single RMS is
+ * taken over the *whole* Q (or K) vector and the [head_dim] weight tiles
+ * across heads -- w_mod is the weight length, w index = i % w_mod).
+ * NOTE: every [[buffer]] parameter must be bound by a same-size entry. */
+kernel void amg_rmsnorm_multi_f32(const device float *x [[buffer(0)]],
+                                  const device float *w [[buffer(1)]],
+                                  device float *y [[buffer(2)]],
+                                  constant uint32_t &n [[buffer(3)]],
+                                  constant uint32_t &n_vec [[buffer(4)]],
+                                  constant float &eps [[buffer(5)]],
+                                  constant uint32_t &w_mod [[buffer(6)]],
+                                  uint gid [[thread_position_in_grid]],
+                                  uint lid [[thread_position_in_threadgroup]],
+                                  uint lsid [[thread_index_in_simdgroup]],
+                                  uint sg [[simdgroup_index_in_threadgroup]],
+                                  uint nsg [[simdgroups_per_threadgroup]],
+                                  uint tsize [[threads_per_threadgroup]]) {
+    const uint v = gid / tsize;
+    if (v >= n_vec) return;
+    const device float *xv = x + (size_t)v * n;
+    device float *yv = y + (size_t)v * n;
+
+    threadgroup float partial[32];
+    float part = 0.0f;
+    for (uint i = lid; i < n; i += tsize) part += xv[i] * xv[i];
+    part = simd_sum(part);
+    if (lsid == 0) partial[sg] = part;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0) {
+        float vv = (lsid < nsg) ? partial[lsid] : 0.0f;
+        vv = simd_sum(vv);
+        if (lsid == 0) partial[0] = vv;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float inv = rsqrt(partial[0] / float(n) + eps);
+    for (uint i = lid; i < n; i += tsize) {
+        yv[i] = xv[i] * inv * w[i % w_mod];
+    }
+}
+
+/* GQA decode attention (v0: one thread per q head, two-pass softmax,
+ * head_dim <= AMG_MAX_HD). Correctness-first; the tiled kernel is P2.
+ * Layouts: q [nq*hd], kc/vc [n_pos, nkv*hd], out [nq*hd]. */
+kernel void amg_attn_gqa_simple_f32(const device float *q [[buffer(0)]],
+                                    const device float *kc [[buffer(1)]],
+                                    const device float *vc [[buffer(2)]],
+                                    device float *out [[buffer(3)]],
+                                    constant uint2 &headcfg [[buffer(4)]], /* nq, nkv */
+                                    constant uint2 &dims [[buffer(5)]],   /* hd, n_pos */
+                                    constant float &scale [[buffer(6)]],  /* 1/sqrt(hd) */
+                                    uint h [[thread_position_in_grid]]) {
+    const uint nq = headcfg.x, nkv = headcfg.y;
+    if (h >= nq) return;
+    const uint hd = dims.x, npos = dims.y;
+    const uint kvh = h * nkv / nq;
+    const device float *qh = q + (size_t)h * hd;
+    const uint row = nkv * hd;
+    const device float *kbase = kc + (size_t)kvh * hd;
+    const device float *vbase = vc + (size_t)kvh * hd;
+
+    /* pass 1: score max */
+    float m = -1e30f;
+    for (uint j = 0; j < npos; ++j) {
+        const device float *kj = kbase + (size_t)j * row;
+        float dot = 0.0f;
+        for (uint i = 0; i < hd; ++i) dot += qh[i] * kj[i];
+        dot *= scale;
+        if (dot > m) m = dot;
+    }
+    /* pass 2: softmax weights and weighted V accumulation */
+    constexpr uint kMaxHd = 128;
+    thread float acc[kMaxHd];
+    for (uint i = 0; i < hd; ++i) acc[i] = 0.0f;
+    float denom = 0.0f;
+    for (uint j = 0; j < npos; ++j) {
+        const device float *kj = kbase + (size_t)j * row;
+        float dot = 0.0f;
+        for (uint i = 0; i < hd; ++i) dot += qh[i] * kj[i];
+        dot *= scale;
+        const float e = exp(dot - m);
+        denom += e;
+        const device float *vj = vbase + (size_t)j * row;
+        for (uint i = 0; i < hd; ++i) acc[i] += e * vj[i];
+    }
+    device float *oh = out + (size_t)h * hd;
+    const float inv = 1.0f / denom;
+    for (uint i = 0; i < hd; ++i) oh[i] = acc[i] * inv;
 }

@@ -50,6 +50,11 @@ class MetalContext {
   bool arena_create(uint64_t bytes, std::string *error);
   void *arena_ptr() const; /* CPU-visible; unified memory */
   uint64_t arena_bytes() const;
+  /* Reserved id under which the arena MTLBuffer is registered, so compute
+   * can bind sub-ranges of it via kernel_run_1d offsets. */
+  static constexpr uint64_t kArenaBufferId = 1;
+  uint64_t arena_buffer_id() const { return kArenaBufferId; }
+
   /* Attach the plan's region table (for dumps). */
   void arena_set_regions(std::vector<ArenaRegionSpec> regions);
   std::string arena_dump() const;

@@ -15,14 +15,16 @@ float fp16_to_fp32(uint16_t h) {
     if (frac == 0) {
       bits = sign << 31; /* +-0 */
     } else {
-      /* subnormal: normalize */
-      int e = -1;
+      /* subnormal: normalize. value = frac * 2^-24; after s shifts,
+       * value = (1 + r/1024) * 2^(-14 - s) -> fp32 exp field 113 - s.
+       * (e starts at 1: after s shifts e = 1 - s, and 112 + e = 113 - s.) */
+      int e = 1;
       uint32_t f = frac;
       do {
         f <<= 1;
         --e;
       } while (!(f & 0x400u));
-      bits = (sign << 31) | (uint32_t(127 - 15 + e) << 23) | ((f & 0x3FFu) << 13);
+      bits = (sign << 31) | (uint32_t(112 + e) << 23) | ((f & 0x3FFu) << 13);
     }
   } else if (exp == 0x1F) {
     bits = (sign << 31) | (0xFFu << 23) | (frac << 13); /* inf / nan */
