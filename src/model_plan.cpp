@@ -30,6 +30,13 @@ ModelHyperparams extract_hyperparams(const GgufFile &f) {
   hp.embedding_length = f.meta_u64(p + "embedding_length");
   hp.feed_forward_length = f.meta_u64(p + "feed_forward_length");
   hp.vocab_size = f.meta_u64(p + "vocab_size");
+  if (!hp.vocab_size) {
+    /* llama.cpp files usually omit <arch>.vocab_size and derive it from
+     * the tokenizer vocabulary instead. */
+    if (const GgufValue *toks = f.find_meta("tokenizer.ggml.tokens")) {
+      if (toks->kind == GgufValue::ARRAY) hp.vocab_size = uint32_t(toks->arr.size());
+    }
+  }
   hp.context_length = f.meta_u64(p + "context_length");
   hp.head_count = f.meta_u64(p + "attention.head_count");
   hp.head_count_kv = f.meta_u64(p + "attention.head_count_kv");

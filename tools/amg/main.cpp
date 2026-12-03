@@ -31,6 +31,8 @@ static void usage() {
       "                                            tensors, and the arena plan\n"
       "  amg bench --selftest                     Metal round-trip self-test\n"
       "  amg demo-fixture <out.gguf>               write a synthetic GGUF fixture\n"
+      "  amg load <file.gguf> [max_context]        full init: parse, plan,\n"
+      "                                            arena, repack + verify\n"
       "  amg chat                                 (arrives in P1)\n"
       "  amg version\n");
 }
@@ -297,6 +299,43 @@ static int cmd_fixture(const char *out_path) {
   return 0;
 }
 
+static int cmd_load(const char *path, uint32_t max_ctx) {
+  amg_config cfg{};
+  cfg.model_path = path;
+  cfg.max_context_tokens = max_ctx;
+  amg_status st = AMG_OK;
+  amg_model *m = amg_init(&cfg, &st);
+  if (!m) {
+    std::fprintf(stderr, "amg load: %s\n", amg_status_string(st));
+    return 1;
+  }
+  amg_model_info info;
+  if (amg_model_get_info(m, &info) != AMG_OK) {
+    std::fprintf(stderr, "amg load: introspection failed\n");
+    amg_free(m);
+    return 1;
+  }
+  std::printf("loaded: %s [%s / %s]\n", info.name, info.architecture,
+              info.quantization);
+  std::printf("  %u layers, heads %u/%u (dim %u), vocab %u, ffn %u",
+              info.n_layers, info.n_heads, info.n_kv_heads, info.head_dim,
+              info.vocab_size, info.feed_forward_length);
+  if (info.expert_count) {
+    std::printf(", %u experts top-%u (ffn %u)", info.expert_count,
+                info.expert_used, info.expert_ffn_length);
+  }
+  std::printf("\n  %llu tensors, arena %.2f GiB (allocated + repacked + verified)\n",
+              (unsigned long long)info.n_tensors,
+              double(info.arena_bytes) / (1024.0 * 1024 * 1024));
+  for (uint32_t i = 0; i < info.n_regions; ++i) {
+    std::printf("  %-12s offset %14llu  bytes %14llu\n", info.regions[i].name,
+                (unsigned long long)info.regions[i].offset,
+                (unsigned long long)info.regions[i].bytes);
+  }
+  amg_free(m);
+  return 0;
+}
+
 int main(int argc, char **argv) {
   if (argc < 2) {
     usage();
@@ -313,6 +352,11 @@ int main(int argc, char **argv) {
     return cmd_selftest();
   }
   if (cmd == "demo-fixture" && argc >= 3) return cmd_fixture(argv[2]);
+  if (cmd == "load" && argc >= 3) {
+    const uint32_t max_ctx =
+        argc >= 4 ? uint32_t(std::strtoul(argv[3], nullptr, 10)) : 32768;
+    return cmd_load(argv[2], max_ctx);
+  }
   if (cmd == "chat") {
     std::printf("amg chat: arrives in P1 (dense end-to-end)\n");
     return 2;

@@ -225,7 +225,7 @@ Inkling-2-Mini: ~20GB weights; global-KV ≈ 32KB/token (8 global layer-applicat
 
 ## 14. Process
 
-- **Status**: P0 started Dec 3, 2026. Scaffold (build, GGUF parser, Metal runtime, arena, CLI, self-test) landed in the first commit; baseline capture (llama.cpp / MLX / Ollama-Inkling on this exact M4 Max) is the remaining P0 item.
+- **Status** (updated 2026-12-03): P0 baselines complete except the 30B-A3B anchor run (weights downloading; table in §7 otherwise final). **P1 started**: P1.1 (tensor registry + weights repack) landed — `amg load` runs the full path (parse → graph → arena → repack → verify) on the real Qwen3-4B in ~0.4s: 399 tensor refs (incl. the tied-embedding alias), 2.32 GiB repacked at 10.8 GB/s. Real-file lessons so far: GGUFs omit `<arch>.vocab_size` (derive from tokenizer array); o-projection naming varies across writers (`attn_output.weight` / `attn_o.weight`, both accepted).
 - Phase exit reviews happen against the exit criteria in §6; `project-plan.md` (this file) is updated at each phase exit.
 
 ### P0 probe findings (M4 Max 128GB, macOS 27.2.1, measured 2026-12-03)

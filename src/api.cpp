@@ -18,17 +18,21 @@
 #include "amg_metallib.h" /* generated: amg::embedded::metallib */
 #include "gguf.hpp"
 #include "metal.hpp"
+#include "model.hpp"
 #include "model_plan.hpp"
 
 #ifndef AMG_MAYBE_UNUSED
 #define AMG_MAYBE_UNUSED __attribute__((unused))
 #endif
 
+#include <chrono>
+
 struct amg_model {
   std::string path;
   amg::GgufFile gguf;
   amg::ModelHyperparams hp;
   amg::ModelPlan plan;
+  amg::ModelGraph graph;
   std::unique_ptr<amg::MetalContext> metal;
   amg_model_info info{};
 };
@@ -150,8 +154,18 @@ amg_model *amg_init(const amg_config *cfg, amg_status *status_out) {
   }
 
   m->hp = amg::extract_hyperparams(m->gguf);
+
+  /* Build the execution graph (v0: qwen3 dense). This is what later
+   * phases execute; unsupported architectures stop here. */
+  if (!m->graph.build(m->gguf, m->hp, &err)) {
+    std::fprintf(stderr, "amg: graph: %s\n", err.c_str());
+    set(AMG_ERR_UNSUPPORTED);
+    delete m;
+    return nullptr;
+  }
+
   const uint32_t max_ctx = cfg->max_context_tokens ? cfg->max_context_tokens : 32768;
-  m->plan = amg::plan_arena(m->hp, raw_tensor_bytes(m->gguf), max_ctx);
+  m->plan = amg::plan_arena(m->hp, m->graph.weights_bytes(), max_ctx);
 
   m->metal = std::make_unique<amg::MetalContext>();
   if (!m->metal->create(&err)) {
@@ -197,6 +211,28 @@ amg_model *amg_init(const amg_config *cfg, amg_status *status_out) {
     regs.push_back({r.name, r.offset, r.bytes});
   }
   m->metal->arena_set_regions(std::move(regs));
+
+  /* Repack the weights into the arena (region 0 is the weights region)
+   * and verify the copy against the mmap'd source. */
+  uint8_t *weights_base =
+      static_cast<uint8_t *>(m->metal->arena_ptr()) + m->plan.regions[0].offset;
+  const auto t0 = std::chrono::steady_clock::now();
+  const uint64_t copied = m->graph.repack(weights_base, &err);
+  const auto t1 = std::chrono::steady_clock::now();
+  if (!m->graph.verify(weights_base, &err)) {
+    std::fprintf(stderr, "amg: repack: %s\n", err.c_str());
+    set(AMG_ERR_METAL);
+    delete m;
+    return nullptr;
+  }
+  const double repack_ms =
+      std::chrono::duration<double, std::milli>(t1 - t0).count();
+  const double gbps = repack_ms > 0 ? double(copied) / (repack_ms / 1e3) / 1e9 : 0.0;
+  std::fprintf(stderr,
+               "amg: repacked %llu tensors (%.2f GiB) in %.1f ms (%.1f GB/s), "
+               "verified\n",
+               (unsigned long long)m->graph.n_tensors(),
+               double(copied) / (1024.0 * 1024 * 1024), repack_ms, gbps);
 
   fill_info(&m->info, m->gguf, m->hp, m->plan, true);
   set(AMG_OK);

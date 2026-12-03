@@ -56,6 +56,7 @@ add_custom_command(
 add_library(amg_core STATIC
   src/api.cpp
   src/gguf.cpp
+  src/model.cpp
   src/model_plan.cpp
   src/metal.mm
   ${AMG_METALLIB_EMBED_H})
@@ -96,3 +97,7 @@ add_test(NAME gguf COMMAND test_gguf)
 add_executable(test_metal tests/test_metal.cpp)
 target_link_libraries(test_metal PRIVATE amg_core)
 add_test(NAME metal COMMAND test_metal)
+
+add_executable(test_model tests/test_model.cpp)
+target_link_libraries(test_model PRIVATE amg_core)
+add_test(NAME model COMMAND test_model)
