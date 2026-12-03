@@ -107,7 +107,7 @@ Qwen3-4B Q4_K_M + Q8_0, prefill + decode with straightforward kernels (dequant G
 
 ### P2 — Kernel performance
 Tiled dequant GEMM with simdgroup matrix ops (+ TensorOps spike: adopt only if faster on M4 Max), fused attention (+RoPE/mask), repack/swizzle tuning, pre-encoded buffers, multi-token sync amortization, chunked prefill with online softmax.
-**Exit**: ≥ 137.3 tok/s raw decode on Qwen3-4B Q4_K_M (best published on M4 Max).
+**Exit**: ≥ 161 tok/s raw decode on Qwen3-4B Q4_K_M (measured local MLX bar — see §7).
 
 ### P3 — MoE
 Fused router softmax → top-8 → grouped expert GEMM. Qwen3-30B-A3B Q4_K_M (+Q8_0).
@@ -142,6 +142,27 @@ Published baselines (vllm-mlx paper, arXiv 2601.19139; Q4_K_M / MLX 4-bit):
 - Inkling-2-Mini: measure Ollama-MLX at P0. Derived roofline ≈ 150–175 raw (≈3.1GB/token weight traffic), realistic raw ~70–100, MTP-boosted effective **150–250** (estimates — measure before promising).
 - 30B-A3B Q4 roofline ≈ 260–270 tok/s theoretical (546 GB/s ÷ ~1.9GB/token); 110 = ~41% of ceiling.
 - BaseRT reference (M4 Pro, self-reported): 0.6B Q4 464.5 (1.56× llama.cpp), 30B-A3B Q4 84.1 (1.04×), MoE prefill 738 vs 407 (1.81×).
+
+### Measured on this machine (M4 Max 128GB, macOS 27.2.1, 2026-12-03) — artifacts in bench/results/
+
+Batch-1, 128-token decode (tg128 / num_predict 128), temp 0:
+
+| Model | Quant | Engine | pp | tg | artifact |
+|---|---|---|---|---|---|
+| Qwen3-4B | Q4_K_M | llama.cpp 1.1.0 (b12774, Metal, repack) | 1,519.6 (pp128) | **135.0** | llamacpp_qwen3-4b_q4km.json |
+| Qwen3-4B | Q4_K_M | Ollama (llama.cpp) | 468.4 | **135.3** | ollama_qwen3_4b-instruct.json |
+| Qwen3-4B | 4-bit | MLX (mlx_lm.benchmark, 3 trials) | 1,393.7 | **161.2** | mlxlm_qwen3-4b_4bit.txt |
+| Qwen3.6-35B-A3B | Q4_K_M | Ollama (llama.cpp) | 230.9 | **107.2** | ollama_qwen3.6_35b-a3b.json |
+| Qwen3.6-35B-A3B | MLX 4-bit | Ollama (MLX backend) | 220.1 | **104.8** | ollama_qwen3.6_35b-mlx.json |
+| Qwen3.8-27B | MLX | Ollama (MLX backend) | 79.0 | **44.4** | ollama_qwen3.8_27b-mlx.json |
+| **Inkling-2-Mini** | **NVFP4** | **Ollama (MLX backend)** | **40.2** | **18.4** | ollama_inkling-2-mini_26b-a5b-nvfp4.json |
+
+**Consequences for the plan's targets:**
+- P2 exit on the 4B dev vehicle moves from "≥137.3 (published)" to **≥161 tok/s** (local MLX wins decode; llama.cpp wins prefill 1519.6 vs 1393.7 — amg should take both).
+- Inkling's incumbent path runs at **~12% of its ~150–175 roofline** — P5 becomes the project's highest-leverage phase; a modest 100 tok/s raw is already 5.4× the incumbent, MTP pushes effective into 8–13× territory.
+- Published-paper numbers (vllm-mlx Jan 2026) understate current llama.cpp (135.0 vs 118.2 measured) — always re-measure locally; the repo's bench/ artifacts are the source of truth.
+- Qwen3.6-35B GGUF blob cannot be parsed by homebrew llama.cpp 12774 (`rope.dimension_sections` 3 vs 4, fork variant) — noted for amg's parser: never hardcode metadata array lengths.
+- (Pending: Qwen3-30B-A3B anchor numbers, downloading.)
 
 ## 8. Memory budget (M4 Max 128GB)
 

@@ -1,1 +1,7 @@
-Fetching 9 files:   0%|          | 0/9 [00:00<?, ?it/s]Fetching 9 files:  11%|█         | 1/9 [00:00<00:01,  5.30it/s]Fetching 9 files:  33%|███▎      | 3/9 [00:00<00:00, 11.51it/s]Fetching 9 files:  67%|██████▋   | 6/9 [00:00<00:00, 16.11it/s]Fetching 9 files:  89%|████████▉ | 8/9 [00:01<00:00,  5.77it/s]
+Fetching 9 files:   0%|          | 0/9 [00:00<?, ?it/s]Fetching 9 files:  11%|█         | 1/9 [00:00<00:01,  5.30it/s]Fetching 9 files:  33%|███▎      | 3/9 [00:00<00:00, 11.51it/s]Fetching 9 files:  67%|██████▋   | 6/9 [00:00<00:00, 16.11it/s]Fetching 9 files:  89%|████████▉ | 8/9 [00:01<00:00,  5.77it/s]Fetching 9 files:  89%|████████▉ | 8/9 [00:20<00:00,  5.77it/s]Fetching 9 files: 100%|██████████| 9/9 [03:17<00:00, 41.15s/it]Fetching 9 files: 100%|██████████| 9/9 [03:17<00:00, 21.98s/it]
+Running warmup..
+Timing with prompt_tokens=128, generation_tokens=128, batch_size=1.
+Trial 1:  prompt_tps=1393.613, generation_tps=159.772, peak_memory=2.683, total_time=0.898
+Trial 2:  prompt_tps=1392.518, generation_tps=162.131, peak_memory=2.684, total_time=0.887
+Trial 3:  prompt_tps=1394.911, generation_tps=161.687, peak_memory=2.684, total_time=0.889
+Averages: prompt_tps=1393.680, generation_tps=161.196, peak_memory=2.684
