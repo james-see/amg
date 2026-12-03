@@ -55,6 +55,7 @@ add_custom_command(
 # ---------------------------------------------------------------------------
 add_library(amg_core STATIC
   src/api.cpp
+  src/dequant.cpp
   src/gguf.cpp
   src/model.cpp
   src/model_plan.cpp
@@ -106,3 +107,7 @@ add_test(NAME model COMMAND test_model)
 add_executable(test_tokenizer tests/test_tokenizer.cpp)
 target_link_libraries(test_tokenizer PRIVATE amg_core)
 add_test(NAME tokenizer COMMAND test_tokenizer)
+
+add_executable(test_kernels tests/test_kernels.cpp)
+target_link_libraries(test_kernels PRIVATE amg_core)
+add_test(NAME kernels COMMAND test_kernels)

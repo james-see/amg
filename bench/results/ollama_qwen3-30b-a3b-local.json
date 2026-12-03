@@ -1,0 +1,59 @@
+{
+  "model": "qwen3-30b-a3b-local",
+  "captured_at": "2026-12-03T07:11:21.015158+00:00",
+  "engine": "ollama",
+  "options": {
+    "num_predict": 128,
+    "temperature": 0.0,
+    "seed": 42,
+    "num_ctx": 4096
+  },
+  "runs": [
+    {
+      "prompt_tokens": 134,
+      "pp_tok_s": 1115.6161281459958,
+      "generated_tokens": 128,
+      "tg_tok_s": 128.17765422876107,
+      "load_s": 0.000446209,
+      "wall_s": 1.123382806777954
+    },
+    {
+      "prompt_tokens": 134,
+      "pp_tok_s": 1117.6632497310102,
+      "generated_tokens": 128,
+      "tg_tok_s": 128.16802828508173,
+      "load_s": 0.000465667,
+      "wall_s": 1.123276710510254
+    },
+    {
+      "prompt_tokens": 134,
+      "pp_tok_s": 1112.2177954847277,
+      "generated_tokens": 128,
+      "tg_tok_s": 127.95572731834785,
+      "load_s": 0.00045075,
+      "wall_s": 1.1256401538848877
+    },
+    {
+      "prompt_tokens": 134,
+      "pp_tok_s": 1110.9084578269305,
+      "generated_tokens": 128,
+      "tg_tok_s": 127.68436425157012,
+      "load_s": 0.000460917,
+      "wall_s": 1.1283340454101562
+    },
+    {
+      "prompt_tokens": 134,
+      "pp_tok_s": 1119.5027402753642,
+      "generated_tokens": 128,
+      "tg_tok_s": 128.2475177091787,
+      "load_s": 0.000451125,
+      "wall_s": 1.1224157810211182
+    }
+  ],
+  "tg_mean_tok_s": 128.04665835858788,
+  "tg_stddev": 0.2300872279366328,
+  "tg_runs": 5,
+  "pp_mean_tok_s": 1115.1816742928056,
+  "pp_stddev": 3.6077532684787377,
+  "pp_runs": 5
+}

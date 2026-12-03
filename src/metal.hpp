@@ -8,6 +8,8 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace amg {
@@ -54,6 +56,27 @@ class MetalContext {
 
   /* Load a compiled .metallib from bytes (embedded or file). */
   bool metallib_load(const unsigned char *data, size_t len, std::string *error);
+
+  /* ---- generic compute (used by tests and later phases) ---- */
+
+  /* Create (and cache) a compute pipeline by kernel function name. */
+  bool kernel_load(const char *name, std::string *error);
+
+  /* Allocate a shared-storage buffer, optionally initializing it from host
+   * memory. Returns a nonzero id. */
+  uint64_t buffer_create(uint64_t bytes, const void *init_data, std::string *error);
+  /* CPU-visible contents pointer of a buffer (unified memory). */
+  void *buffer_contents(uint64_t id);
+  /* Drop a buffer. */
+  void buffer_release(uint64_t id);
+
+  /* Dispatch a 1D grid. Buffers bind at indices 0..n-1 (offsets parallel,
+   * empty = all zero); inline_args bind as bytes at the following indices
+   * (small scalars/constants). Waits for completion. */
+  bool kernel_run_1d(const char *name, const std::vector<uint64_t> &buffers,
+                      const std::vector<uint64_t> &offsets,
+                      const std::vector<std::pair<const void *, uint64_t>> &inline_args,
+                      uint64_t grid, uint32_t group, std::string *error);
 
   /* Encode + execute the amg_selftest_fill kernel and verify 1M results.
    * ms_submit_to_wait (optional) receives the submit->wait duration. */

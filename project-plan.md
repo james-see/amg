@@ -111,7 +111,7 @@ Tiled dequant GEMM with simdgroup matrix ops (+ TensorOps spike: adopt only if f
 
 ### P3 — MoE
 Fused router softmax → top-8 → grouped expert GEMM. Qwen3-30B-A3B Q4_K_M (+Q8_0).
-**Exit**: ≥ 110 tok/s raw decode (best published M4 Max: vllm-metal 110.3) + prefill ≥ 1.5× measured llama.cpp baseline.
+**Exit**: ≥ 131.8 tok/s raw decode (measured local llama.cpp, this machine) + prefill ≥ 1,007 tok/s (measured local llama.cpp pp128).
 
 ### P4 — Layer-wise fusion + ICB + speculative decoding
 Per-layer fused mixer/MLP kernels stitched by pre-encoded ICB with GPU-resident control state. Both drafter interfaces: external draft model (Qwen3-0.6B/4B for 30B-A3B) and MTP-head driver (ready for P5). Acceptance sampling, batched verify, GPU-resident commit/rollback.
@@ -135,7 +135,7 @@ Published baselines (vllm-mlx paper, arXiv 2601.19139; Q4_K_M / MLX 4-bit):
 |---|---|---|---|---|
 | Qwen3-4B | 118.2 | 128.9 | 137.3 | **≥ 140** |
 | Qwen3-8B | 76.9 | 79.9 | 87.1 | **≥ 90** |
-| Qwen3-30B-A3B | 89.9 | 107.4 | 110.3 | **≥ 110 raw / ~140 stretch / 180–250 w/ spec decode** |
+| Qwen3-30B-A3B | 89.9 | 107.4 | 110.3 | **≥ 131.8 raw / ~160 stretch / 220–280 w/ spec decode** (local bar: 131.8) |
 
 - Prefill: **≥ 1.5× measured llama.cpp** on 30B-A3B (BaseRT demonstrated 1.81× on M4 Pro).
 - Q8_0: measured at P0 (fewer published numbers).
@@ -155,6 +155,8 @@ mlx_lm.benchmark, 3 trials.
 | Qwen3-4B | Q4_K_M | llama.cpp 1.1.0 (b12774, Metal, repack) | 1,519.6 (pp128) | **135.0** | llamacpp_qwen3-4b_q4km.json |
 | Qwen3-4B | Q4_K_M | Ollama (llama.cpp) | 1,527.0 ± 4.1 | **133.6 ± 0.4** | ollama_qwen3_4b-instruct.json |
 | Qwen3-4B | 4-bit | MLX (mlx_lm.benchmark) | 1,393.7 | **161.2** | mlxlm_qwen3-4b_4bit.txt |
+| **Qwen3-30B-A3B** | Q4_K_M | llama.cpp 1.1.0 (anchor, 5 reps) | **1,006.9 ± 38** | **131.8 ± 1.3** | llamacpp_qwen3-30b-a3b_q4km.json |
+| **Qwen3-30B-A3B** | Q4_K_M | Ollama (llama.cpp, same GGUF, 5 runs) | **1,115.2 ± 3.6** | **128.0 ± 0.2** | ollama_qwen3-30b-a3b-local.json |
 | Qwen3.6-35B-A3B | Q4_K_M | Ollama (llama.cpp) | 881.3 ± 5.2 | **106.0 ± 0.2** | ollama_qwen3.6_35b-a3b.json |
 | Qwen3.6-35B-A3B | MLX 4-bit | Ollama (MLX backend) | 839.5 ± 240 (noisy) | **110.9 ± 0.2** | ollama_qwen3.6_35b-mlx.json |
 | Qwen3.8-27B | MLX | Ollama (MLX backend) | 257.7 ± 28.6 | **49.9 ± 6.4** ⚠ | ollama_qwen3.8_27b-mlx.json |
@@ -167,7 +169,7 @@ mlx_lm.benchmark, 3 trials.
 - Qwen3.8-27B MLX decode declines monotonically within a 5-run set (61→45 tok/s) — thermal/power behavior to watch in our own benches.
 - Published-paper numbers (vllm-mlx Jan 2026) understate current llama.cpp (135.0 vs 118.2 measured) — always re-measure locally; the repo's bench/ artifacts are the source of truth.
 - Qwen3.6-35B GGUF blob cannot be parsed by homebrew llama.cpp 12774 (`rope.dimension_sections` 3 vs 4, fork variant) — noted for amg's parser: never hardcode metadata array lengths.
-- (Pending: Qwen3-30B-A3B anchor numbers, downloading.)
+- (Qwen3-30B-A3B anchor measured: llama.cpp 131.8 ± 1.3 tok/s tg128 — the published best of 110.3 was stale by +20%; published 4B numbers were stale by +14–19%. Re-measure, always.)
 
 ## 8. Memory budget (M4 Max 128GB)
 

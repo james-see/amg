@@ -74,6 +74,9 @@ struct MetalContext::Impl {
   uint64_t arena_bytes = 0;
   std::vector<ArenaRegionSpec> regions;
   MetalInfo info;
+  std::unordered_map<std::string, id<MTLComputePipelineState>> pipelines;
+  std::unordered_map<uint64_t, id<MTLBuffer>> buffers;
+  uint64_t next_buffer_id = 1;
 };
 
 MetalContext::MetalContext() : impl_(new Impl) {}
@@ -187,6 +190,107 @@ bool MetalContext::metallib_load(const unsigned char *data, size_t len, std::str
       }
       return false;
     }
+  }
+  return true;
+}
+
+bool MetalContext::kernel_load(const char *name, std::string *error) {
+  @autoreleasepool {
+    if (!impl_->library) {
+      if (error) *error = "metallib not loaded";
+      return false;
+    }
+    const std::string key(name);
+    auto it = impl_->pipelines.find(key);
+    if (it != impl_->pipelines.end()) return true;
+    NSError *nserr = nil;
+    id<MTLFunction> fn = [impl_->library newFunctionWithName:[NSString stringWithUTF8String:name]];
+    if (!fn) {
+      if (error) *error = std::string("kernel '") + name + "' not found in library";
+      return false;
+    }
+    id<MTLComputePipelineState> ps = [impl_->device newComputePipelineStateWithFunction:fn error:&nserr];
+    if (!ps) {
+      if (error) {
+        *error = std::string("pipeline for '") + name + "' failed: ";
+        *error += nserr.localizedDescription.UTF8String ?: "?";
+      }
+      return false;
+    }
+    impl_->pipelines[key] = ps;
+  }
+  return true;
+}
+
+uint64_t MetalContext::buffer_create(uint64_t bytes, const void *init_data,
+                                     std::string *error) {
+  @autoreleasepool {
+    if (!impl_->device) {
+      if (error) *error = "context not created";
+      return 0;
+    }
+    if (bytes > impl_->info.max_buffer_length) {
+      if (error) *error = "buffer exceeds maxBufferLength";
+      return 0;
+    }
+    id<MTLBuffer> buf = [impl_->device newBufferWithLength:(NSUInteger)bytes
+                                                   options:MTLResourceStorageModeShared];
+    if (!buf) {
+      if (error) *error = "MTLBuffer allocation failed";
+      return 0;
+    }
+    if (init_data && bytes) {
+      std::memcpy(buf.contents, init_data, size_t(bytes));
+    }
+    const uint64_t id_ = impl_->next_buffer_id++;
+    impl_->buffers[id_] = buf;
+    return id_;
+  }
+}
+
+void *MetalContext::buffer_contents(uint64_t id_) {
+  auto it = impl_->buffers.find(id_);
+  return it == impl_->buffers.end() ? nullptr : it->second.contents;
+}
+
+void MetalContext::buffer_release(uint64_t id_) { impl_->buffers.erase(id_); }
+
+bool MetalContext::kernel_run_1d(const char *name,
+                                  const std::vector<uint64_t> &buffers,
+                                  const std::vector<uint64_t> &offsets,
+                                  const std::vector<std::pair<const void *, uint64_t>> &inline_args,
+                                  uint64_t grid, uint32_t group,
+                                  std::string *error) {
+  @autoreleasepool {
+    auto it = impl_->pipelines.find(name);
+    if (it == impl_->pipelines.end()) {
+      if (error) *error = std::string("kernel '") + name + "' not loaded";
+      return false;
+    }
+    id<MTLCommandBuffer> cb = [impl_->queue commandBuffer];
+    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+    [enc setComputePipelineState:it->second];
+    for (size_t i = 0; i < buffers.size(); ++i) {
+      auto bi = impl_->buffers.find(buffers[i]);
+      if (bi == impl_->buffers.end()) {
+        if (error) *error = "bad buffer id";
+        return false;
+      }
+      const uint64_t off = i < offsets.size() ? offsets[i] : 0;
+      [enc setBuffer:bi->second offset:(NSUInteger)off atIndex:i];
+    }
+    for (size_t i = 0; i < inline_args.size(); ++i) {
+      [enc setBytes:inline_args[i].first
+              length:(NSUInteger)inline_args[i].second
+             atIndex:buffers.size() + i];
+    }
+    const uint64_t groups = (grid + group - 1) / group;
+    [enc dispatchThreads:MTLSizeMake((NSUInteger)grid, 1, 1)
+   threadsPerThreadgroup:MTLSizeMake((NSUInteger)group, 1, 1)];
+    [enc endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    (void)groups;
   }
   return true;
 }
