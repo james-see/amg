@@ -145,21 +145,26 @@ Published baselines (vllm-mlx paper, arXiv 2601.19139; Q4_K_M / MLX 4-bit):
 
 ### Measured on this machine (M4 Max 128GB, macOS 27.2.1, 2026-12-03) — artifacts in bench/results/
 
-Batch-1, 128-token decode (tg128 / num_predict 128), temp 0:
+Batch-1, 128-token decode + ~128-token prefill, temp 0. Ollama numbers: 1
+discarded warm-up run + 5 recorded runs with unique-prefix prompts (defeats
+prefix caching), mean ± stddev. llama.cpp: llama-bench, 3 reps. MLX:
+mlx_lm.benchmark, 3 trials.
 
 | Model | Quant | Engine | pp | tg | artifact |
 |---|---|---|---|---|---|
 | Qwen3-4B | Q4_K_M | llama.cpp 1.1.0 (b12774, Metal, repack) | 1,519.6 (pp128) | **135.0** | llamacpp_qwen3-4b_q4km.json |
-| Qwen3-4B | Q4_K_M | Ollama (llama.cpp) | 468.4 | **135.3** | ollama_qwen3_4b-instruct.json |
-| Qwen3-4B | 4-bit | MLX (mlx_lm.benchmark, 3 trials) | 1,393.7 | **161.2** | mlxlm_qwen3-4b_4bit.txt |
-| Qwen3.6-35B-A3B | Q4_K_M | Ollama (llama.cpp) | 230.9 | **107.2** | ollama_qwen3.6_35b-a3b.json |
-| Qwen3.6-35B-A3B | MLX 4-bit | Ollama (MLX backend) | 220.1 | **104.8** | ollama_qwen3.6_35b-mlx.json |
-| Qwen3.8-27B | MLX | Ollama (MLX backend) | 79.0 | **44.4** | ollama_qwen3.8_27b-mlx.json |
-| **Inkling-2-Mini** | **NVFP4** | **Ollama (MLX backend)** | **40.2** | **18.4** | ollama_inkling-2-mini_26b-a5b-nvfp4.json |
+| Qwen3-4B | Q4_K_M | Ollama (llama.cpp) | 1,527.0 ± 4.1 | **133.6 ± 0.4** | ollama_qwen3_4b-instruct.json |
+| Qwen3-4B | 4-bit | MLX (mlx_lm.benchmark) | 1,393.7 | **161.2** | mlxlm_qwen3-4b_4bit.txt |
+| Qwen3.6-35B-A3B | Q4_K_M | Ollama (llama.cpp) | 881.3 ± 5.2 | **106.0 ± 0.2** | ollama_qwen3.6_35b-a3b.json |
+| Qwen3.6-35B-A3B | MLX 4-bit | Ollama (MLX backend) | 839.5 ± 240 (noisy) | **110.9 ± 0.2** | ollama_qwen3.6_35b-mlx.json |
+| Qwen3.8-27B | MLX | Ollama (MLX backend) | 257.7 ± 28.6 | **49.9 ± 6.4** ⚠ | ollama_qwen3.8_27b-mlx.json |
+| **Inkling-2-Mini** | **NVFP4** | **Ollama (MLX backend)** | **584.3 ± 2.9** | **69.7 ± 6.8** (60–78, bimodal) | ollama_inkling-2-mini_26b-a5b-nvfp4.json |
 
 **Consequences for the plan's targets:**
-- P2 exit on the 4B dev vehicle moves from "≥137.3 (published)" to **≥161 tok/s** (local MLX wins decode; llama.cpp wins prefill 1519.6 vs 1393.7 — amg should take both).
-- Inkling's incumbent path runs at **~12% of its ~150–175 roofline** — P5 becomes the project's highest-leverage phase; a modest 100 tok/s raw is already 5.4× the incumbent, MTP pushes effective into 8–13× territory.
+- P2 exit on the 4B dev vehicle: **≥161 tok/s** (local MLX wins decode; llama.cpp wins prefill 1,519.6 vs 1,393.7 — amg should take both).
+- Ollama's steady-state prefill on the 4B (1,527.0) matches llama-bench (1,519.6) — server overhead is negligible; kernels are what matter.
+- Inkling's incumbent runs at **~69.7 tok/s steady-state (~40% of its ~150–175 roofline)**, and its first-token-after-load is much worse (cold MLX compile + cold weights: single-shot first runs measured 18–40 tok/s). P5 remains the highest-leverage phase: ~2–2.5× headroom on raw decode plus the MTP head on top. amg should also win cold-start, which incumbents handle poorly.
+- Qwen3.8-27B MLX decode declines monotonically within a 5-run set (61→45 tok/s) — thermal/power behavior to watch in our own benches.
 - Published-paper numbers (vllm-mlx Jan 2026) understate current llama.cpp (135.0 vs 118.2 measured) — always re-measure locally; the repo's bench/ artifacts are the source of truth.
 - Qwen3.6-35B GGUF blob cannot be parsed by homebrew llama.cpp 12774 (`rope.dimension_sections` 3 vs 4, fork variant) — noted for amg's parser: never hardcode metadata array lengths.
 - (Pending: Qwen3-30B-A3B anchor numbers, downloading.)
