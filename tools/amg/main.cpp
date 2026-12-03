@@ -20,6 +20,7 @@
 #include "gguf_writer.hpp"
 #include "metal.hpp"
 #include "model_plan.hpp"
+#include "tokenizer.hpp"
 
 static void usage() {
   std::printf(
@@ -33,6 +34,8 @@ static void usage() {
       "  amg demo-fixture <out.gguf>               write a synthetic GGUF fixture\n"
       "  amg load <file.gguf> [max_context]        full init: parse, plan,\n"
       "                                            arena, repack + verify\n"
+      "  amg tokenize <file.gguf> [--json] [--pre] <text>\n"
+      "                                            BPE tokenization debug\n"
       "  amg chat                                 (arrives in P1)\n"
       "  amg version\n");
 }
@@ -336,6 +339,46 @@ static int cmd_load(const char *path, uint32_t max_ctx) {
   return 0;
 }
 
+static int cmd_tokenize(const char *path, bool json_out, bool show_pre,
+                        const char *text) {
+  std::string err;
+  amg::GgufFile f = amg::gguf_parse(path, &err);
+  if (!f.version()) {
+    std::fprintf(stderr, "amg tokenize: %s\n", err.c_str());
+    return 1;
+  }
+  amg::Tokenizer tok;
+  if (!tok.build(f, &err)) {
+    std::fprintf(stderr, "amg tokenize: %s\n", err.c_str());
+    return 1;
+  }
+  const std::vector<int32_t> ids = tok.encode(text);
+  if (json_out) {
+    std::printf("{\"ids\":[");
+    for (size_t i = 0; i < ids.size(); ++i) {
+      std::printf("%s%d", i ? "," : "", ids[i]);
+    }
+    std::printf("]}\n");
+    return 0;
+  }
+  std::printf("tokenizer: %u tokens, eos %d\n", tok.vocab_size(), tok.eos_id());
+  std::printf("text: %s\n", text);
+  if (show_pre) {
+    std::printf("pretokens:");
+    for (const auto &w : amg::Tokenizer::pretokenize(text)) {
+      std::printf(" [%s]", w.c_str());
+    }
+    std::printf("\n");
+  }
+  std::printf("ids (%zu):", ids.size());
+  for (int32_t id : ids) std::printf(" %d", id);
+  std::printf("\npieces:");
+  for (int32_t id : ids) std::printf(" {%s}", tok.token_text(id).c_str());
+  std::printf("\nroundtrip: %s\n",
+              tok.decode(ids) == std::string(text) ? "ok" : "MISMATCH");
+  return 0;
+}
+
 int main(int argc, char **argv) {
   if (argc < 2) {
     usage();
@@ -356,6 +399,27 @@ int main(int argc, char **argv) {
     const uint32_t max_ctx =
         argc >= 4 ? uint32_t(std::strtoul(argv[3], nullptr, 10)) : 32768;
     return cmd_load(argv[2], max_ctx);
+  }
+  if (cmd == "tokenize" && argc >= 4) {
+    bool json_out = false, show_pre = false;
+    const char *path = nullptr;
+    const char *text = nullptr;
+    for (int a = 2; a < argc; ++a) {
+      const std::string arg = argv[a];
+      if (arg == "--json") json_out = true;
+      else if (arg == "--pre") show_pre = true;
+      else if (!path) path = argv[a];
+      else if (!text) text = argv[a];
+      else {
+        std::fprintf(stderr, "amg tokenize: unexpected argument '%s'\n", arg.c_str());
+        return 2;
+      }
+    }
+    if (!path || !text) {
+      std::fprintf(stderr, "amg tokenize: need <file.gguf> and <text>\n");
+      return 2;
+    }
+    return cmd_tokenize(path, json_out, show_pre, text);
   }
   if (cmd == "chat") {
     std::printf("amg chat: arrives in P1 (dense end-to-end)\n");

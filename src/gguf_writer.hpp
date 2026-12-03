@@ -53,6 +53,13 @@ class GgufWriter {
     }
     add(k, 9, std::move(raw));
   }
+  void kv_array_u32(const std::string &k, const std::vector<uint32_t> &vs) {
+    std::vector<uint8_t> raw;
+    put_u32(raw, 4); /* element vtype: UINT32 */
+    put_u64(raw, vs.size());
+    for (uint32_t v : vs) put_u32(raw, v);
+    add(k, 9, std::move(raw));
+  }
 
   void tensor(const std::string &name, uint32_t ggml_type, std::vector<uint64_t> dims,
               std::vector<uint8_t> data) {

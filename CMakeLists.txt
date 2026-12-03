@@ -58,6 +58,7 @@ add_library(amg_core STATIC
   src/gguf.cpp
   src/model.cpp
   src/model_plan.cpp
+  src/tokenizer.cpp
   src/metal.mm
   ${AMG_METALLIB_EMBED_H})
 set_source_files_properties(${AMG_METALLIB_EMBED_H} PROPERTIES HEADER_FILE_ONLY TRUE)
@@ -101,3 +102,7 @@ add_test(NAME metal COMMAND test_metal)
 add_executable(test_model tests/test_model.cpp)
 target_link_libraries(test_model PRIVATE amg_core)
 add_test(NAME model COMMAND test_model)
+
+add_executable(test_tokenizer tests/test_tokenizer.cpp)
+target_link_libraries(test_tokenizer PRIVATE amg_core)
+add_test(NAME tokenizer COMMAND test_tokenizer)
