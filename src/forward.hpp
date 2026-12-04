@@ -31,6 +31,11 @@ struct ForwardLayout {
   uint64_t bx = 0, bh = 0, bq = 0, bk = 0, bv = 0, battn = 0, bo = 0;
   uint64_t bnorm = 0, bgate = 0, bup = 0, bact = 0, blogits = 0;
   uint64_t bscores = 0, bdenom = 0;
+  /* P3 MoE scratch: router output (ids + weights) and per-slot expert
+   * activations. Reused by every layer (dispatch order guarantees the
+   * route is consumed before the next layer's route overwrites it). */
+  uint64_t moe_ids = 0, moe_wts = 0, moe_rlogits = 0;
+  uint64_t moe_gate = 0, moe_up = 0, moe_act = 0, moe_outs = 0;
   static constexpr uint32_t kMaxVerifyM = 8;
   uint64_t act_bytes = 0;
 

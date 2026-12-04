@@ -1198,3 +1198,386 @@ kernel void amg_attn_gqa_simple_f32(const device float *q [[buffer(0)]],
     const float inv = 1.0f / denom;
     for (uint i = 0; i < hd; ++i) oh[i] = acc[i] * inv;
 }
+
+/* ---- P3 MoE: router + top-k + expert gemvs -----------------------------
+ *
+ * llama.cpp qwen3moe semantics (build_moe_ffn, build 12774): softmax over
+ * ALL experts, top-k selection, weights renormalized over the selected
+ * (norm_w=true; the 2^-14 sum clamp is unreachable for softmax top-k),
+ * no shared expert, swiglu FFN, weighted sum AFTER the expert down-proj.
+ *
+ * The top-k ids are produced and consumed ON the GPU (single-submit: no
+ * CPU readback of the routing). All expert tensors are expert-major
+ * 3D slices of repacked 2D matrices, so a kernel reaches expert e's row
+ * r with base + e*slice_stride + r*row_bytes. */
+
+/* generic F32 gemv (the router is F32 under Q4_K_M); cooperative
+ * 64-thread/2-row groups like the quant gemvs -- the fused router's
+ * one-thread-per-expert serial 8KB walks were latency-bound (~200us/layer) */
+kernel void amg_gemv_f32(const device float *w [[buffer(0)]],
+                         const device float *x [[buffer(1)]],
+                         device float *y [[buffer(2)]],
+                         constant uint32_t &k [[buffer(3)]],
+                         constant uint32_t &n_rows [[buffer(4)]],
+                         uint gid [[thread_position_in_grid]],
+                         uint lane [[thread_position_in_threadgroup]],
+                         uint lsid [[thread_index_in_simdgroup]]) {
+    const uint row = (gid / 64) * 2 + ((gid % 64) / 32);
+    if (row >= n_rows) return;
+    const device float *rb = w + (size_t)row * k;
+    float acc0 = 0.0f, acc1 = 0.0f;
+    for (uint c = lsid; c < k; c += 64) {
+        acc0 += rb[c] * x[c];
+        if (c + 32 < k) acc1 += rb[c + 32] * x[c + 32];
+    }
+    const float total = simd_sum(acc0 + acc1);
+    if (lsid == 0) y[row] = total;
+}
+
+/* router top-k (llama.cpp qwen3moe semantics) over precomputed logits:
+ * softmax over all experts, top-k selection, weights renormalized over
+ * the selection. One threadgroup; thread 0 does the serial part (128
+ * experts is tiny). */
+kernel void amg_moe_topk_f32(const device float *rlogits [[buffer(0)]],
+                              device int32_t *ids [[buffer(1)]],
+                              device float *wts [[buffer(2)]],
+                              constant uint32_t &n_expert [[buffer(3)]],
+                              constant uint32_t &topk [[buffer(4)]],
+                              uint gid [[thread_position_in_grid]],
+                              uint lane [[thread_position_in_threadgroup]]) {
+    threadgroup float logits[128];
+    if (gid < n_expert) logits[gid] = rlogits[gid];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lane == 0) {
+        float m = -1e30f;
+        for (uint e = 0; e < n_expert; ++e) m = fmax(m, logits[e]);
+        float sum = 0.0f;
+        for (uint e = 0; e < n_expert; ++e) {
+            logits[e] = exp(logits[e] - m);
+            sum += logits[e];
+        }
+        /* normalize first (llama.cpp ggml_soft_max), THEN the top-k
+         * weights renormalize over the selection -- dividing normalized
+         * probs by the raw-exp sum made the weights sum to ~0.03. */
+        for (uint e = 0; e < n_expert; ++e) logits[e] /= sum;
+        float wsum = 0.0f;
+        for (uint s = 0; s < topk; ++s) {
+            uint best = 0xFFFFFFFFu;
+            float bv = -1.0f;
+            for (uint e = 0; e < n_expert; ++e) {
+                if (logits[e] > bv) {
+                    bv = logits[e];
+                    best = e;
+                }
+            }
+            ids[s] = int32_t(best);
+            wts[s] = bv;
+            wsum += bv;
+            logits[best] = -1.0f; /* removed from selection */
+        }
+        for (uint s = 0; s < topk; ++s) wts[s] /= wsum;
+    }
+}
+
+/* gate + up gemv for the selected experts (Q4_K). x is the shared hidden
+ * state (all slots consume the same vector); y_gate/y_up are [slot][rows].
+ * Grid: ((n_slots*rows + 1)/2)*64 threads, 64-thread groups = 2 rows. */
+/* Q4_K repacked-row dot with x (see amg_gemv_q4_k for the layout math). */
+inline float moe_q4k_row_dot(const device uint8_t *rb, const device float *x,
+                             uint nchunks, uint lsid) {
+    const device uint8_t *hdr = rb;
+    const device uint8_t *nib = rb + (size_t)(nchunks / 8) * 16;
+    float acc0 = 0.0f, acc1 = 0.0f;
+    uint8_t s0, m0, s1, m1;
+    for (uint c = lsid; c < nchunks; c += 64) {
+        {
+            const uint b = c >> 3;
+            const uint w8 = c & 7;
+            const uint gg = w8 >> 1;
+            const uint hlf = w8 & 1;
+            const device uint8_t *h = hdr + (size_t)b * 16;
+            const float d = h2f(h);
+            const float mn = h2f(h + 2);
+            get_scale_min_k4(2 * gg + 0, h + 4, s0, m0);
+            get_scale_min_k4(2 * gg + 1, h + 4, s1, m1);
+            const float d1 = d * s0, mm1 = mn * m0;
+            const float d2 = d * s1, mm2 = mn * m1;
+            const device uint8_t *q4 = nib + (size_t)b * 128 + (size_t)w8 * 16;
+            const device float *xlo = x + (size_t)(256 * b + 64 * gg + 16 * hlf);
+            const device float *xhi = xlo + 32;
+            for (uint i = 0; i < 16; ++i) {
+                const float lo = float(q4[i] & 0xF);
+                const float hi = float(q4[i] >> 4);
+                acc0 += (d1 * lo - mm1) * xlo[i];
+                acc0 += (d2 * hi - mm2) * xhi[i];
+            }
+        }
+        if (c + 32 < nchunks) {
+            const uint c2 = c + 32;
+            const uint b = c2 >> 3;
+            const uint w8 = c2 & 7;
+            const uint gg = w8 >> 1;
+            const uint hlf = w8 & 1;
+            const device uint8_t *h = hdr + (size_t)b * 16;
+            const float d = h2f(h);
+            const float mn = h2f(h + 2);
+            get_scale_min_k4(2 * gg + 0, h + 4, s0, m0);
+            get_scale_min_k4(2 * gg + 1, h + 4, s1, m1);
+            const float d1 = d * s0, mm1 = mn * m0;
+            const float d2 = d * s1, mm2 = mn * m1;
+            const device uint8_t *q4 = nib + (size_t)b * 128 + (size_t)w8 * 16;
+            const device float *xlo = x + (size_t)(256 * b + 64 * gg + 16 * hlf);
+            const device float *xhi = xlo + 32;
+            for (uint i = 0; i < 16; ++i) {
+                const float lo = float(q4[i] & 0xF);
+                const float hi = float(q4[i] >> 4);
+                acc1 += (d1 * lo - mm1) * xlo[i];
+                acc1 += (d2 * hi - mm2) * xhi[i];
+            }
+        }
+    }
+    return simd_sum(acc0 + acc1);
+}
+
+kernel void amg_moe_gateup_q4k(const device uint8_t *gw [[buffer(0)]],
+                               const device uint8_t *uw [[buffer(1)]],
+                               const device float *x [[buffer(2)]],
+                               const device int32_t *ids [[buffer(3)]],
+                               device float *yg [[buffer(4)]],
+                               device float *yu [[buffer(5)]],
+                               constant uint32_t &k [[buffer(6)]],
+                               constant uint32_t &rows [[buffer(7)]],
+                               constant uint32_t &n_slots [[buffer(8)]],
+                               constant uint64_t &slice_stride [[buffer(9)]],
+                               uint gid [[thread_position_in_grid]],
+                               uint lane [[thread_position_in_threadgroup]],
+                               uint lsid [[thread_index_in_simdgroup]]) {
+    const uint g = (gid / 64) * 2 + ((gid % 64) / 32);
+    if (g >= n_slots * rows) return;
+    const uint slot = g / rows;
+    const uint row = g % rows;
+    const uint64_t expert = uint64_t(ids[slot]);
+    const uint nblk = k / 256;
+    const uint nchunks = nblk * 8;
+    const size_t row_off = expert * slice_stride + (size_t)row * nblk * 144;
+    const device uint8_t *ghdr = gw + row_off;
+    const device uint8_t *gnib = ghdr + (size_t)nblk * 16;
+    const device uint8_t *uhdr = uw + row_off;
+    const device uint8_t *unib = uhdr + (size_t)nblk * 16;
+    /* scalar dual-acc (lean dequant at M=1) with the x walk SHARED by the
+     * gate and up dots: four independent FMA chains. */
+    float a0g = 0.0f, a1g = 0.0f, a0u = 0.0f, a1u = 0.0f;
+    uint8_t s0, m0, s1, m1;
+    for (uint c = lsid; c < nchunks; c += 64) {
+        {
+            const uint b = c >> 3;
+            const uint w8 = c & 7;
+            const uint gg = w8 >> 1;
+            const uint hlf = w8 & 1;
+            const device uint8_t *hg = ghdr + (size_t)b * 16;
+            const float dg = h2f(hg);
+            const float mng = h2f(hg + 2);
+            get_scale_min_k4(2 * gg + 0, hg + 4, s0, m0);
+            get_scale_min_k4(2 * gg + 1, hg + 4, s1, m1);
+            const float d1g = dg * s0, mm1g = mng * m0;
+            const float d2g = dg * s1, mm2g = mng * m1;
+            const device uint8_t *hu = uhdr + (size_t)b * 16;
+            const float du = h2f(hu);
+            const float mnu = h2f(hu + 2);
+            get_scale_min_k4(2 * gg + 0, hu + 4, s0, m0);
+            get_scale_min_k4(2 * gg + 1, hu + 4, s1, m1);
+            const float d1u = du * s0, mm1u = mnu * m0;
+            const float d2u = du * s1, mm2u = mnu * m1;
+            const device uint8_t *q4g = gnib + (size_t)b * 128 + (size_t)w8 * 16;
+            const device uint8_t *q4u = unib + (size_t)b * 128 + (size_t)w8 * 16;
+            const device float *xlo = x + (size_t)(256 * b + 64 * gg + 16 * hlf);
+            const device float *xhi = xlo + 32;
+            for (uint i = 0; i < 16; ++i) {
+                const float xv0 = xlo[i];
+                const float xv1 = xhi[i];
+                a0g += (d1g * float(q4g[i] & 0xF) - mm1g) * xv0;
+                a0g += (d2g * float(q4g[i] >> 4) - mm2g) * xv1;
+                a0u += (d1u * float(q4u[i] & 0xF) - mm1u) * xv0;
+                a0u += (d2u * float(q4u[i] >> 4) - mm2u) * xv1;
+            }
+        }
+        if (c + 32 < nchunks) {
+            const uint c2 = c + 32;
+            const uint b = c2 >> 3;
+            const uint w8 = c2 & 7;
+            const uint gg = w8 >> 1;
+            const uint hlf = w8 & 1;
+            const device uint8_t *hg = ghdr + (size_t)b * 16;
+            const float dg = h2f(hg);
+            const float mng = h2f(hg + 2);
+            get_scale_min_k4(2 * gg + 0, hg + 4, s0, m0);
+            get_scale_min_k4(2 * gg + 1, hg + 4, s1, m1);
+            const float d1g = dg * s0, mm1g = mng * m0;
+            const float d2g = dg * s1, mm2g = mng * m1;
+            const device uint8_t *hu = uhdr + (size_t)b * 16;
+            const float du = h2f(hu);
+            const float mnu = h2f(hu + 2);
+            get_scale_min_k4(2 * gg + 0, hu + 4, s0, m0);
+            get_scale_min_k4(2 * gg + 1, hu + 4, s1, m1);
+            const float d1u = du * s0, mm1u = mnu * m0;
+            const float d2u = du * s1, mm2u = mnu * m1;
+            const device uint8_t *q4g = gnib + (size_t)b * 128 + (size_t)w8 * 16;
+            const device uint8_t *q4u = unib + (size_t)b * 128 + (size_t)w8 * 16;
+            const device float *xlo = x + (size_t)(256 * b + 64 * gg + 16 * hlf);
+            const device float *xhi = xlo + 32;
+            for (uint i = 0; i < 16; ++i) {
+                const float xv0 = xlo[i];
+                const float xv1 = xhi[i];
+                a1g += (d1g * float(q4g[i] & 0xF) - mm1g) * xv0;
+                a1g += (d2g * float(q4g[i] >> 4) - mm2g) * xv1;
+                a1u += (d1u * float(q4u[i] & 0xF) - mm1u) * xv0;
+                a1u += (d2u * float(q4u[i] >> 4) - mm2u) * xv1;
+            }
+        }
+    }
+    const float tg = simd_sum(a0g + a1g);
+    const float tu = simd_sum(a0u + a1u);
+    if (lsid == 0) {
+        yg[(size_t)slot * rows + row] = tg;
+        yu[(size_t)slot * rows + row] = tu;
+    }
+}
+
+kernel void amg_moe_down_q6k(const device uint8_t *w [[buffer(0)]],
+                             const device float *x [[buffer(1)]],
+                             const device int32_t *ids [[buffer(2)]],
+                             device float *y [[buffer(3)]],
+                             constant uint32_t &k [[buffer(4)]],
+                             constant uint32_t &rows [[buffer(5)]],
+                             constant uint32_t &n_slots [[buffer(6)]],
+                             constant uint64_t &slice_stride [[buffer(7)]],
+                             uint gid [[thread_position_in_grid]],
+                             uint lane [[thread_position_in_threadgroup]],
+                             uint lsid [[thread_index_in_simdgroup]]) {
+    const uint g = (gid / 64) * 2 + ((gid % 64) / 32);
+    if (g >= n_slots * rows) return;
+    const uint slot = g / rows;
+    const uint row = g % rows;
+    const uint64_t expert = uint64_t(ids[slot]);
+    const uint nblk = k / 256;
+    const uint nchunks = nblk * 4;
+    const device uint8_t *rb =
+        w + expert * slice_stride + (size_t)row * nblk * 224;
+    const device uint8_t *hdr = rb;
+    const device uint8_t *data = rb + (size_t)nblk * 32;
+    const device float *xs = x + (size_t)slot * k;
+    float acc0 = 0.0f, acc1 = 0.0f;
+    for (uint c = lsid; c < nchunks; c += 64) {
+        {
+            const uint b = c >> 2;
+            const uint grp = c & 3;
+            const uint n = (grp >> 1) * 128;
+            const uint n_off = (grp >> 1) * 8;
+            const uint l0 = (grp & 1) * 16;
+            const uint isi = grp & 1;
+            const device uint8_t *h = hdr + (size_t)b * 32;
+            const float d = h2f(h + 16);
+            const device int8_t *sc = reinterpret_cast<const device int8_t *>(h);
+            const float s1 = d * float(sc[n_off + isi + 0]);
+            const float s2 = d * float(sc[n_off + isi + 2]);
+            const float s3 = d * float(sc[n_off + isi + 4]);
+            const float s4 = d * float(sc[n_off + isi + 6]);
+            const device uint8_t *g48 = data + (size_t)b * 192 + (size_t)grp * 48;
+            const device uint8_t *ql_lo = g48;
+            const device uint8_t *ql_hi = g48 + 16;
+            const device uint8_t *qh = g48 + 32;
+            const uint e0 = 256 * b + n + l0;
+            const device float *xe1 = xs + (size_t)e0;
+            const device float *xe2 = xs + (size_t)(e0 + 32);
+            const device float *xe3 = xs + (size_t)(e0 + 64);
+            const device float *xe4 = xs + (size_t)(e0 + 96);
+            for (uint i = 0; i < 16; ++i) {
+                const int q1 = int(ql_lo[i] & 0xF) | (((qh[i] >> 0) & 3) << 4);
+                const int q2 = int(ql_hi[i] & 0xF) | (((qh[i] >> 2) & 3) << 4);
+                const int q3 = int(ql_lo[i] >> 4) | (((qh[i] >> 4) & 3) << 4);
+                const int q4v = int(ql_hi[i] >> 4) | (((qh[i] >> 6) & 3) << 4);
+                acc0 += s1 * float(q1 - 32) * xe1[i];
+                acc0 += s2 * float(q2 - 32) * xe2[i];
+                acc0 += s3 * float(q3 - 32) * xe3[i];
+                acc0 += s4 * float(q4v - 32) * xe4[i];
+            }
+        }
+        if (c + 32 < nchunks) {
+            const uint c2 = c + 32;
+            const uint b = c2 >> 2;
+            const uint grp = c2 & 3;
+            const uint n = (grp >> 1) * 128;
+            const uint n_off = (grp >> 1) * 8;
+            const uint l0 = (grp & 1) * 16;
+            const uint isi = grp & 1;
+            const device uint8_t *h = hdr + (size_t)b * 32;
+            const float d = h2f(h + 16);
+            const device int8_t *sc = reinterpret_cast<const device int8_t *>(h);
+            const float s1 = d * float(sc[n_off + isi + 0]);
+            const float s2 = d * float(sc[n_off + isi + 2]);
+            const float s3 = d * float(sc[n_off + isi + 4]);
+            const float s4 = d * float(sc[n_off + isi + 6]);
+            const device uint8_t *g48 = data + (size_t)b * 192 + (size_t)grp * 48;
+            const device uint8_t *ql_lo = g48;
+            const device uint8_t *ql_hi = g48 + 16;
+            const device uint8_t *qh = g48 + 32;
+            const uint e0 = 256 * b + n + l0;
+            const device float *xe1 = xs + (size_t)e0;
+            const device float *xe2 = xs + (size_t)(e0 + 32);
+            const device float *xe3 = xs + (size_t)(e0 + 64);
+            const device float *xe4 = xs + (size_t)(e0 + 96);
+            for (uint i = 0; i < 16; ++i) {
+                const int q1 = int(ql_lo[i] & 0xF) | (((qh[i] >> 0) & 3) << 4);
+                const int q2 = int(ql_hi[i] & 0xF) | (((qh[i] >> 2) & 3) << 4);
+                const int q3 = int(ql_lo[i] >> 4) | (((qh[i] >> 4) & 3) << 4);
+                const int q4v = int(ql_hi[i] >> 4) | (((qh[i] >> 6) & 3) << 4);
+                acc1 += s1 * float(q1 - 32) * xe1[i];
+                acc1 += s2 * float(q2 - 32) * xe2[i];
+                acc1 += s3 * float(q3 - 32) * xe3[i];
+                acc1 += s4 * float(q4v - 32) * xe4[i];
+            }
+        }
+    }
+    const float total = simd_sum(acc0 + acc1);
+    if (lsid == 0) y[(size_t)slot * rows + row] = total;
+}
+
+/* down gemv for the selected experts (Q4_K variant; half of the 30B's
+ * ffn_down_exps tensors are Q4_K under Q4_K_M). x is PER-SLOT. */
+kernel void amg_moe_down_q4k(const device uint8_t *w [[buffer(0)]],
+                             const device float *x [[buffer(1)]],
+                             const device int32_t *ids [[buffer(2)]],
+                             device float *y [[buffer(3)]],
+                             constant uint32_t &k [[buffer(4)]],
+                             constant uint32_t &rows [[buffer(5)]],
+                             constant uint32_t &n_slots [[buffer(6)]],
+                             constant uint64_t &slice_stride [[buffer(7)]],
+                             uint gid [[thread_position_in_grid]],
+                             uint lane [[thread_position_in_threadgroup]],
+                             uint lsid [[thread_index_in_simdgroup]]) {
+    const uint g = (gid / 64) * 2 + ((gid % 64) / 32);
+    if (g >= n_slots * rows) return;
+    const uint slot = g / rows;
+    const uint row = g % rows;
+    const uint64_t expert = uint64_t(ids[slot]);
+    const uint nchunks = (k / 256) * 8;
+    const size_t row_off = expert * slice_stride + (size_t)row * (k / 256) * 144;
+    const device float *xs = x + (size_t)slot * k;
+    const float total = moe_q4k_row_dot(w + row_off, xs, nchunks, lsid);
+    if (lsid == 0) y[(size_t)slot * rows + row] = total;
+}
+
+/* weighted combine: y[j] = sum_s wts[s] * outs[s][j] */
+kernel void amg_moe_combine(const device float *outs [[buffer(0)]],
+                             const device float *wts [[buffer(1)]],
+                             device float *y [[buffer(2)]],
+                             constant uint32_t &hidden [[buffer(3)]],
+                             constant uint32_t &n_slots [[buffer(4)]],
+                             uint t [[thread_position_in_grid]]) {
+    if (t >= hidden) return;
+    float acc = 0.0f;
+    for (uint s = 0; s < n_slots; ++s) {
+        acc += wts[s] * outs[(size_t)s * hidden + t];
+    }
+    y[t] = acc;
+}

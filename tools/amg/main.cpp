@@ -128,7 +128,8 @@ static int cmd_info(const char *path, uint32_t max_ctx) {
   std::printf("\n== tensors (%llu, %llu bytes raw) ==\n", (unsigned long long)f.tensor_count(),
               (unsigned long long)raw);
   const auto &ts = f.tensors();
-  const bool print_all = ts.size() <= 48;
+  const bool print_all = ts.size() <= 48 ||
+      (getenv("AMG_INFO_ALL") && getenv("AMG_INFO_ALL")[0] == '1');
   auto print_tensor = [](const amg::GgufTensorInfo &t) {
     std::printf("  %-44s %-7s dims [", t.name.c_str(), amg::ggml_type_name(t.type));
     for (size_t i = 0; i < t.dims.size(); ++i) {
@@ -809,6 +810,20 @@ static int cmd_fwdcmp(const char *path, const char *ptext, uint32_t gen_tokens) 
     }
     ++pos;
     next = amg::greedy_argmax(arena, L, vocab);
+    if (getenv("AMG_DUMP_TOPK")) {
+      const float *lg =
+          reinterpret_cast<const float *>(arena + L.act_base + L.logits);
+      std::vector<std::pair<float, int32_t>> all;
+      for (uint32_t i = 0; i < vocab; ++i) all.push_back({lg[i], int32_t(i)});
+      std::partial_sort(all.begin(), all.begin() + 3, all.end(),
+                        [](auto &a, auto &b) { return a.first > b.first; });
+      std::fprintf(stderr,
+                   "pos %u: top1=%d[%s] %.6f  top2=%d[%s] %.6f  gap=%.6f\n", pos,
+                   all[0].second, tok.token_text(all[0].second).c_str(),
+                   double(all[0].first), all[1].second,
+                   tok.token_text(all[1].second).c_str(), double(all[1].first),
+                   double(all[0].first - all[1].first));
+    }
   }
   std::printf("%s\n", out.c_str());
   return 0;
@@ -843,6 +858,7 @@ static int cmd_fwdcmp_batch(const char *path, const char *ptext) {
       "amg_rmsnorm_multi_f32", "amg_rope_neox_f32", "amg_attn_gqa_simple_f32",
       "amg_add_f32",           "amg_swiglu_f32",    "amg_kv_write_f32",
       "amg_gemv_q8_0",         "amg_gemv_q4_k",     "amg_gemv_q6_k", "amg_gemv_f16",
+      "amg_gemv_f32", "amg_moe_topk_f32", "amg_moe_gateup_q4k", "amg_moe_down_q6k", "amg_moe_down_q4k", "amg_moe_combine",
       "amg_gemm_q8_0_m",       "amg_gemm_q4_k_m",   "amg_gemm_q6_k_m",
       "amg_attn_scores_m",     "amg_attn_softmax_m", "amg_attn_av_m",
       "amg_rope_m_f32",        "amg_kv_write_m_f32", "amg_gemv_f16", "amg_gemm_f16_m",
@@ -983,6 +999,7 @@ static int cmd_fwdcmp_full(const char *path, const char *ptext) {
       "amg_add_f32",           "amg_swiglu_f32",    "amg_kv_write_f32",
       "amg_attn_scores_f32",    "amg_attn_softmax_f32", "amg_attn_av_f32",
       "amg_gemv_q8_0",         "amg_gemv_q4_k",     "amg_gemv_q6_k", "amg_gemv_f16",
+      "amg_gemv_f32", "amg_moe_topk_f32", "amg_moe_gateup_q4k", "amg_moe_down_q6k", "amg_moe_down_q4k", "amg_moe_combine",
       "amg_dequant_q8_0",      "amg_dequant_q4_k",  "amg_dequant_q6_k",
   };
   for (const char *k : kernels) {

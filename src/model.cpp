@@ -15,13 +15,15 @@ constexpr uint64_t kRegionAlign = 64 * 1024;
 
 uint64_t align_up(uint64_t x, uint64_t a) { return ((x + a - 1) / a) * a; }
 
-/* Required per-layer tensors for qwen3 dense (llama.cpp naming). The
- * o-projection name varies across GGUF writers: try `name`, then `alt`. */
+/* Required per-layer tensors (llama.cpp naming). The o-projection name
+ * varies across GGUF writers: try `name`, then `alt`. The FFN half is
+ * architecture-dependent: dense qwen3 uses ffn_gate/up/down; qwen3moe
+ * uses a router + 3D expert tensors ([k, rows, n_expert] slices). */
 struct LayerTensor {
   const char *name;
   const char *alt;
 };
-const LayerTensor kLayerTensors[] = {
+const LayerTensor kAttnTensors[] = {
     {"attn_norm.weight", nullptr},
     {"attn_q.weight", nullptr},
     {"attn_k.weight", nullptr},
@@ -30,9 +32,17 @@ const LayerTensor kLayerTensors[] = {
     {"attn_q_norm.weight", nullptr},
     {"attn_k_norm.weight", nullptr},
     {"ffn_norm.weight", nullptr},
+};
+const LayerTensor kDenseFfnTensors[] = {
     {"ffn_gate.weight", nullptr},
     {"ffn_up.weight", nullptr},
     {"ffn_down.weight", nullptr},
+};
+const LayerTensor kMoeFfnTensors[] = {
+    {"ffn_gate_inp.weight", nullptr},
+    {"ffn_gate_exps.weight", nullptr},
+    {"ffn_up_exps.weight", nullptr},
+    {"ffn_down_exps.weight", nullptr},
 };
 
 }  // namespace
@@ -43,10 +53,10 @@ bool ModelGraph::build(const GgufFile &f, const ModelHyperparams &hp, std::strin
     return false;
   };
 
-  if (hp.architecture != "qwen3") {
+  if (hp.architecture != "qwen3" && hp.architecture != "qwen3moe") {
     return fail("model graph for architecture '" + hp.architecture +
-                "' arrives later in the plan (qwen3 dense is the P1 scope; "
-                "qwen3moe in P3; qwen3.6/inkling in P5+)");
+                "' arrives later in the plan (qwen3 dense + qwen3moe are "
+                "P1/P3 scope; qwen3.6/inkling in P5+)");
   }
   if (!hp.valid) {
     return fail("incomplete hyperparameters -- cannot build a graph");
@@ -66,11 +76,13 @@ bool ModelGraph::build(const GgufFile &f, const ModelHyperparams &hp, std::strin
     r.ggml_type = info.type;
     r.dims = info.dims;
     /* P2: arena layout is the repacked (GPU-wide-load) layout; nbytes is
-     * its size. src stays the raw GGUF row stream (mmap). */
+     * its size. src stays the raw GGUF row stream (mmap). 3D expert
+     * tensors are expert-major slices of repacked 2D matrices. */
     const uint64_t k = info.dims.empty() ? 0 : info.dims[0];
     const uint64_t rows = info.dims.size() < 2 ? 1 : info.dims[1];
+    const uint64_t exps = info.dims.size() < 3 ? 1 : info.dims[2];
     const uint64_t rp = amg::repacked_row_bytes(info.type, k);
-    r.nbytes = rp ? rp * rows : info.data_size;
+    r.nbytes = rp ? rp * rows * exps : info.data_size;
     r.src = f.tensor_data(info);
     if (!info.data_size || !r.src) {
       fail(std::string("tensor '") + name + "' has unknown size or unreadable data");
@@ -114,18 +126,36 @@ bool ModelGraph::build(const GgufFile &f, const ModelHyperparams &hp, std::strin
 
   /* Layers. */
   n_layers_ = hp.block_count;
+  const bool moe = hp.expert_count > 0;
   for (uint32_t l = 0; l < n_layers_; ++l) {
-    for (const auto &lt : kLayerTensors) {
-      std::string name = "blk." + std::to_string(l) + "." + lt.name;
-      auto li = by_name.find(name);
-      if (li == by_name.end() && lt.alt) {
-        /* Alternate naming used by some GGUF writers. */
-        std::string alt_name = "blk." + std::to_string(l) + "." + lt.alt;
-        li = by_name.find(alt_name);
-        if (li != by_name.end()) name = alt_name;
+    auto add_layer_list = [&](const LayerTensor *list, size_t n) -> bool {
+      for (size_t i = 0; i < n; ++i) {
+        std::string name = "blk." + std::to_string(l) + "." + list[i].name;
+        auto li = by_name.find(name);
+        if (li == by_name.end() && list[i].alt) {
+          /* Alternate naming used by some GGUF writers. */
+          std::string alt_name = "blk." + std::to_string(l) + "." + list[i].alt;
+          li = by_name.find(alt_name);
+          if (li != by_name.end()) name = alt_name;
+        }
+        if (li == by_name.end()) return fail("missing tensor " + name);
+        if (!add(*li->second, name.c_str(), false)) return false;
       }
-      if (li == by_name.end()) return fail("missing tensor " + name);
-      if (!add(*li->second, name.c_str(), false)) return false;
+      return true;
+    };
+    if (!add_layer_list(kAttnTensors, sizeof kAttnTensors / sizeof kAttnTensors[0])) {
+      return false;
+    }
+    if (moe) {
+      if (!add_layer_list(kMoeFfnTensors,
+                          sizeof kMoeFfnTensors / sizeof kMoeFfnTensors[0])) {
+        return false;
+      }
+    } else {
+      if (!add_layer_list(kDenseFfnTensors,
+                          sizeof kDenseFfnTensors / sizeof kDenseFfnTensors[0])) {
+        return false;
+      }
     }
   }
 
@@ -147,6 +177,7 @@ uint64_t ModelGraph::repack(uint8_t *dst_base, std::string *err) const {
     uint8_t *dst = dst_base + t.arena_offset;
     const uint64_t k = t.dims.empty() ? 0 : t.dims[0];
     const uint64_t rows = t.dims.size() < 2 ? 1 : t.dims[1];
+    const uint64_t exps = t.dims.size() < 3 ? 1 : t.dims[2];
     /* raw row stride from the GGUF block geometry */
     uint64_t belem = 1, bbytes = 4;
     switch (t.ggml_type) {
@@ -159,12 +190,19 @@ uint64_t ModelGraph::repack(uint8_t *dst_base, std::string *err) const {
     }
     const uint64_t raw_stride = k / belem * bbytes;
     const uint64_t rep_stride = amg::repacked_row_bytes(t.ggml_type, k);
-    if (rep_stride) {
-      for (uint64_t r = 0; r < rows; ++r) {
-        repack_row(t.ggml_type, t.src + r * raw_stride, dst + r * rep_stride, k);
+    /* expert slices are expert-major in both layouts */
+    const uint64_t raw_slice = raw_stride * rows;
+    const uint64_t rep_slice = (rep_stride ? rep_stride : raw_stride) * rows;
+    for (uint64_t e = 0; e < exps; ++e) {
+      const uint8_t *esrc = t.src + e * raw_slice;
+      uint8_t *edst = dst + e * rep_slice;
+      if (rep_stride) {
+        for (uint64_t r = 0; r < rows; ++r) {
+          repack_row(t.ggml_type, esrc + r * raw_stride, edst + r * rep_stride, k);
+        }
+      } else {
+        std::memcpy(edst, esrc, size_t(t.nbytes) / size_t(exps));
       }
-    } else {
-      std::memcpy(dst, t.src, size_t(t.nbytes));
     }
     copied += t.nbytes;
   }
@@ -184,6 +222,7 @@ bool ModelGraph::verify(const uint8_t *dst_base, std::string *err) const {
     if (t.tied) return true;
     const uint64_t k = t.dims.empty() ? 1 : t.dims[0];
     const uint64_t rows = t.dims.size() < 2 ? 1 : t.dims[1];
+    const uint64_t exps = t.dims.size() < 3 ? 1 : t.dims[2];
     if (k < 256 || rows == 0) return true;
     uint64_t belem = 1, bbytes = 4;
     switch (t.ggml_type) {
@@ -197,16 +236,26 @@ bool ModelGraph::verify(const uint8_t *dst_base, std::string *err) const {
     const uint64_t raw_stride = k / belem * bbytes;
     const uint64_t rep_stride = repacked_row_bytes(t.ggml_type, k);
     std::vector<float> a(k), b(k);
-    for (uint64_t r : {0ull, rows / 2, rows - 1}) {
-      const uint8_t *raw = t.src + r * raw_stride;
-      const uint8_t *rep = dst_base + t.arena_offset + r * (rep_stride ? rep_stride : raw_stride);
-      if (!dequant_row(t.ggml_type, raw, k, a.data())) return false;
-      if (rep_stride) {
-        dequant_row_repacked(t.ggml_type, rep, k, b.data());
-      } else {
-        dequant_row(t.ggml_type, rep, k, b.data());
+    /* sample experts (0, mid, last) x rows (0, mid, last) */
+    const uint64_t es[] = {0, exps / 2, exps - 1};
+    const uint64_t rs[] = {0, rows / 2, rows - 1};
+    for (uint64_t ei = 0; ei < (exps > 1 ? 3u : 1u); ++ei) {
+      const uint64_t raw_slice = raw_stride * rows * es[ei];
+      const uint64_t rep_slice =
+          (rep_stride ? rep_stride : raw_stride) * rows * es[ei];
+      for (uint64_t ri = 0; ri < 3; ++ri) {
+        const uint64_t r = rs[ri];
+        const uint8_t *raw = t.src + raw_slice + r * raw_stride;
+        const uint8_t *rep =
+            dst_base + t.arena_offset + rep_slice + r * (rep_stride ? rep_stride : raw_stride);
+        if (!dequant_row(t.ggml_type, raw, k, a.data())) return false;
+        if (rep_stride) {
+          dequant_row_repacked(t.ggml_type, rep, k, b.data());
+        } else {
+          dequant_row(t.ggml_type, rep, k, b.data());
+        }
+        if (std::memcmp(a.data(), b.data(), size_t(k) * 4) != 0) return false;
       }
-      if (std::memcmp(a.data(), b.data(), size_t(k) * 4) != 0) return false;
     }
     return true;
   };

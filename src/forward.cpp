@@ -97,6 +97,17 @@ bool ForwardLayout::build(const ModelHyperparams &hp, const ModelPlan &plan,
   blogits = slot(kMaxVerifyM * vocab);
   bscores = slot(kMaxVerifyM * hp.head_count * (max_ctx + kMaxVerifyM));
   bdenom = slot(kMaxVerifyM * nq);
+  /* P3 MoE scratch (per-token, layer-reused) */
+  const uint32_t e_used = hp.expert_used_count ? hp.expert_used_count : 1;
+  const uint64_t e_ffn = hp.expert_feed_forward_length ? hp.expert_feed_forward_length : 1;
+  const uint64_t e_cnt = hp.expert_count ? hp.expert_count : 1;
+  moe_rlogits = slot(e_cnt);         /* router logits [n_expert] */
+  moe_ids = slot(e_used);           /* int32 ids */
+  moe_wts = slot(e_used);          /* float weights */
+  moe_gate = slot(uint64_t(e_used) * e_ffn);
+  moe_up = slot(uint64_t(e_used) * e_ffn);
+  moe_act = slot(uint64_t(e_used) * e_ffn);
+  moe_outs = slot(uint64_t(e_used) * hidden);
   act_bytes = align16(off);
 
   kv_row = nkvq * f;
@@ -240,25 +251,34 @@ bool forward_once(const ModelGraph &g, const ModelHyperparams &hp,
   const float posf = float(pos);
   const float theta = float(hp.rope_freq_base ? hp.rope_freq_base : 1000000.0);
   const uint32_t kv_row_floats = nkv * hd;
+  /* debug bisection: 1 = attention only, 2 = ffn/moe only (AMG_BATCH_PART) */
+  static const uint32_t dbg_part = [] {
+    const char *e = getenv("AMG_BATCH_PART");
+    return e ? uint32_t(atoi(e)) : 0u;
+  }();
 
   for (uint32_t l = 0; l < hp.block_count; ++l) {
-    const TensorRef *attn_norm = g.find("blk." + std::to_string(l) + ".attn_norm.weight");
-    const TensorRef *attn_q = g.find("blk." + std::to_string(l) + ".attn_q.weight");
-    const TensorRef *attn_k = g.find("blk." + std::to_string(l) + ".attn_k.weight");
-    const TensorRef *attn_v = g.find("blk." + std::to_string(l) + ".attn_v.weight");
-    const TensorRef *attn_o = g.find("blk." + std::to_string(l) + ".attn_output.weight");
-    const TensorRef *attn_q_norm = g.find("blk." + std::to_string(l) + ".attn_q_norm.weight");
-    const TensorRef *attn_k_norm = g.find("blk." + std::to_string(l) + ".attn_k_norm.weight");
-    const TensorRef *ffn_norm = g.find("blk." + std::to_string(l) + ".ffn_norm.weight");
-    const TensorRef *ffn_gate = g.find("blk." + std::to_string(l) + ".ffn_gate.weight");
-    const TensorRef *ffn_up = g.find("blk." + std::to_string(l) + ".ffn_up.weight");
-    const TensorRef *ffn_down = g.find("blk." + std::to_string(l) + ".ffn_down.weight");
+    const std::string pfx = "blk." + std::to_string(l) + ".";
+    const TensorRef *attn_norm = g.find(pfx + "attn_norm.weight");
+    const TensorRef *attn_q = g.find(pfx + "attn_q.weight");
+    const TensorRef *attn_k = g.find(pfx + "attn_k.weight");
+    const TensorRef *attn_v = g.find(pfx + "attn_v.weight");
+    const TensorRef *attn_o = g.find(pfx + "attn_output.weight");
+    const TensorRef *attn_q_norm = g.find(pfx + "attn_q_norm.weight");
+    const TensorRef *attn_k_norm = g.find(pfx + "attn_k_norm.weight");
+    const TensorRef *ffn_norm = g.find(pfx + "ffn_norm.weight");
+    const TensorRef *ffn_gate = g.find(pfx + "ffn_gate.weight");
+    const TensorRef *ffn_up = g.find(pfx + "ffn_up.weight");
+    const TensorRef *ffn_down = g.find(pfx + "ffn_down.weight");
+    const bool dense_ffn = hp.expert_count == 0;
     if (!attn_norm || !attn_q || !attn_k || !attn_v || !attn_o || !attn_q_norm ||
-        !attn_k_norm || !ffn_norm || !ffn_gate || !ffn_up || !ffn_down) {
+        !attn_k_norm || !ffn_norm ||
+        (dense_ffn && (!ffn_gate || !ffn_up || !ffn_down))) {
       return fail("missing tensor in layer " + std::to_string(l));
     }
 
     /* attention block */
+    if (dbg_part != 2) {
     rmsnorm(attn_norm, L.x, L.h);
     if (!gemv(attn_q, L.h, L.q)) return false;
     if (!gemv(attn_k, L.h, L.k)) return false;
@@ -300,21 +320,95 @@ bool forward_once(const ModelGraph &g, const ModelHyperparams &hp,
     note(ForwardQueue::kNposPairU32, 1); /* dims is arg 1 */
     if (!gemv(attn_o, L.attn, L.o)) return false;
 
+    } /* dbg_part: attention */
     const uint32_t hidden = hp.embedding_length;
+    if (dbg_part != 1) {
     push("amg_add_f32", {aid, aid, aid}, {A + L.x, A + L.o, A + L.x},
          {bytes(&hidden, 4)}, (hidden + 31) / 32 * 32, 32);
+    } else {
+      push("amg_add_f32", {aid, aid, aid}, {A + L.x, A + L.o, A + L.x},
+           {bytes(&hidden, 4)}, (hidden + 31) / 32 * 32, 32);
+    }
 
     /* FFN block */
+    if (dbg_part != 1) {
     rmsnorm(ffn_norm, L.x, L.h);
-    if (!gemv(ffn_gate, L.h, L.gate)) return false;
-    if (!gemv(ffn_up, L.h, L.up)) return false;
-    const uint32_t ffn = hp.feed_forward_length;
-    push("amg_swiglu_f32", {aid, aid, aid},
-         {A + L.gate, A + L.up, A + L.act}, {bytes(&ffn, 4)},
-         (ffn + 63) / 64 * 64, 64);
-    if (!gemv(ffn_down, L.act, L.o)) return false;
-    push("amg_add_f32", {aid, aid, aid}, {A + L.x, A + L.o, A + L.x},
-         {bytes(&hidden, 4)}, (hidden + 31) / 32 * 32, 32);
+    if (hp.expert_count > 0) {
+      /* P3 MoE (llama.cpp qwen3moe semantics): router softmax + top-k +
+       * renormalized weights, expert gemvs via GPU-resident ids. All
+       * dispatches are position-independent (ids/wts flow through the
+       * arena), so the queue stays build-once. */
+      const TensorRef *gate_inp = g.find(pfx + "ffn_gate_inp.weight");
+      const TensorRef *gate_exps = g.find(pfx + "ffn_gate_exps.weight");
+      const TensorRef *up_exps = g.find(pfx + "ffn_up_exps.weight");
+      const TensorRef *down_exps = g.find(pfx + "ffn_down_exps.weight");
+      if (!gate_inp || !gate_exps || !up_exps || !down_exps) {
+        return fail("missing MoE tensors in layer " + std::to_string(l));
+      }
+      if (gate_inp->ggml_type != 0 || gate_exps->ggml_type != 12 ||
+          up_exps->ggml_type != 12 ||
+          (down_exps->ggml_type != 12 && down_exps->ggml_type != 14)) {
+        return fail("P3 supports F32 router + Q4_K gate/up + Q4_K/Q6_K "
+                    "down MoE layers (Q4_K_M policy)");
+      }
+      const uint32_t hidden32 = hp.embedding_length;
+      const uint32_t topk = hp.expert_used_count;
+      const uint32_t effn = hp.expert_feed_forward_length;
+      const uint32_t n_expert = hp.expert_count;
+      const uint32_t slots_rows = topk * effn;
+      const uint64_t gate_slice = uint64_t(effn) *
+          amg::repacked_row_bytes(gate_exps->ggml_type, hidden32);
+      const uint64_t down_slice = uint64_t(hidden32) *
+          amg::repacked_row_bytes(down_exps->ggml_type, effn);
+      /* router: cooperative F32 gemv -> logits, then top-k + renorm */
+      push("amg_gemv_f32", {aid, aid, aid},
+           {W + gate_inp->arena_offset, A + L.h, A + L.moe_rlogits},
+           {bytes(&hidden32, 4), bytes(&n_expert, 4)},
+           uint64_t((n_expert + 1) / 2) * 64, 64);
+      push("amg_moe_topk_f32", {aid, aid, aid},
+           {A + L.moe_rlogits, A + L.moe_ids, A + L.moe_wts},
+           {bytes(&n_expert, 4), bytes(&topk, 4)}, n_expert, n_expert);
+      /* gate + up for the top-k experts */
+      push("amg_moe_gateup_q4k", {aid, aid, aid, aid, aid, aid},
+           {W + gate_exps->arena_offset, W + up_exps->arena_offset, A + L.h,
+            A + L.moe_ids, A + L.moe_gate, A + L.moe_up},
+           {bytes(&hidden32, 4), bytes(&effn, 4), bytes(&topk, 4),
+            bytes(&gate_slice, 8)},
+           uint64_t((slots_rows + 1) / 2) * 64, 64);
+      /* swiglu over [topk][effn] */
+      push("amg_swiglu_f32", {aid, aid, aid},
+           {A + L.moe_gate, A + L.moe_up, A + L.moe_act},
+           {bytes(&slots_rows, 4)},
+           (uint64_t(slots_rows) + 63) / 64 * 64, 64);
+      /* down gemv per slot (per-slot activations) */
+      const uint32_t down_rows = topk * hidden32;
+      const char *down_kernel =
+          down_exps->ggml_type == 14 ? "amg_moe_down_q6k" : "amg_moe_down_q4k";
+      push(down_kernel, {aid, aid, aid, aid},
+           {W + down_exps->arena_offset, A + L.moe_act, A + L.moe_ids,
+            A + L.moe_outs},
+           {bytes(&effn, 4), bytes(&hidden32, 4), bytes(&topk, 4),
+            bytes(&down_slice, 8)},
+           uint64_t((down_rows + 1) / 2) * 64, 64);
+      /* weighted combine into o */
+      push("amg_moe_combine", {aid, aid, aid},
+           {A + L.moe_outs, A + L.moe_wts, A + L.o},
+           {bytes(&hidden32, 4), bytes(&topk, 4)},
+           (uint64_t(hidden32) + 63) / 64 * 64, 64);
+    } else {
+      if (!gemv(ffn_gate, L.h, L.gate)) return false;
+      if (!gemv(ffn_up, L.h, L.up)) return false;
+      const uint32_t ffn = hp.feed_forward_length;
+      push("amg_swiglu_f32", {aid, aid, aid},
+           {A + L.gate, A + L.up, A + L.act}, {bytes(&ffn, 4)},
+           (ffn + 63) / 64 * 64, 64);
+      if (!gemv(ffn_down, L.act, L.o)) return false;
+    }
+    if (dbg_part != 1) {
+      push("amg_add_f32", {aid, aid, aid}, {A + L.x, A + L.o, A + L.x},
+           {bytes(&hidden, 4)}, (hidden + 31) / 32 * 32, 32);
+    }
+    } /* dbg_part: ffn */
 
     if (snap) {
       /* Snapshots need per-step completion; fall back to batched-with-sync
@@ -825,6 +919,31 @@ bool forward_cpu(const ModelGraph &g, const ModelHyperparams &hp,
     return true;
   };
 
+  /* Expert-slice gemv: expert e's [rows x k] matrix is a slice of the
+   * expert-major 3D tensor at src + e*(rows*row_bytes). */
+  auto gemv_exp = [&](const TensorRef *w, uint64_t expert, uint64_t k,
+                     uint64_t rows, const float *xin, float *yout) -> bool {
+    uint64_t belem, bbytes;
+    switch (w->ggml_type) {
+      case 0: belem = 1; bbytes = 4; break;
+      case 1: belem = 1; bbytes = 2; break;
+      case 8: belem = 32; bbytes = 34; break;
+      case 12: belem = 256; bbytes = 144; break;
+      case 14: belem = 256; bbytes = 210; break;
+      default: return fail("unsupported gemv type");
+    }
+    const uint64_t row_bytes = k / belem * bbytes;
+    const uint8_t *esrc = w->src + expert * rows * row_bytes;
+    std::vector<float> wrow(k);
+    for (uint64_t r = 0; r < rows; ++r) {
+      dequant_row(w->ggml_type, esrc + r * row_bytes, k, wrow.data());
+      float acc = 0.0f;
+      for (uint64_t i = 0; i < k; ++i) acc += wrow[i] * xin[i];
+      yout[r] = acc;
+    }
+    return true;
+  };
+
   for (uint32_t l = 0; l < hp.block_count; ++l) {
     const std::string p = "blk." + std::to_string(l) + ".";
     const TensorRef *an = g.find(p + "attn_norm.weight");
@@ -838,7 +957,14 @@ bool forward_cpu(const ModelGraph &g, const ModelHyperparams &hp,
     const TensorRef *fg = g.find(p + "ffn_gate.weight");
     const TensorRef *fu = g.find(p + "ffn_up.weight");
     const TensorRef *fd = g.find(p + "ffn_down.weight");
-    if (!an || !aq || !ak || !av || !ao || !aqn || !akn || !fn || !fg || !fu || !fd) {
+    const bool dense_ffn = hp.expert_count == 0;
+    const TensorRef *gi = g.find(p + "ffn_gate_inp.weight");
+    const TensorRef *ge = g.find(p + "ffn_gate_exps.weight");
+    const TensorRef *ue = g.find(p + "ffn_up_exps.weight");
+    const TensorRef *de = g.find(p + "ffn_down_exps.weight");
+    if (!an || !aq || !ak || !av || !ao || !aqn || !akn || !fn ||
+        (dense_ffn ? (!fg || !fu || !fd)
+                   : (!gi || !ge || !ue || !de))) {
       return fail("missing tensors in layer " + std::to_string(l));
     }
 
@@ -911,12 +1037,79 @@ bool forward_cpu(const ModelGraph &g, const ModelHyperparams &hp,
     /* ffn */
     cpu_rmsnorm(x.data(), (const float *)(arena + W + fn->arena_offset),
                 uint32_t(hidden64), eps, h.data());
-    if (!gemv(fg, h.data(), gate.data())) return false;
-    if (!gemv(fu, h.data(), up.data())) return false;
-    for (uint64_t i = 0; i < ffn64; ++i) {
-      act[i] = up[i] * (gate[i] / (1.0f + std::exp(-double(gate[i]))));
+    if (!dense_ffn) {
+      /* P3 MoE mirror (llama.cpp qwen3moe: softmax over all experts,
+       * top-k, weights renormalized over the selection). */
+      const uint32_t n_expert = hp.expert_count;
+      const uint32_t topk = hp.expert_used_count;
+      const uint32_t effn = hp.expert_feed_forward_length;
+      std::vector<float> rlogits(n_expert);
+      if (debug_dump() && l == 0) {
+        dbg("cpu ffnh", h.data(), hidden64);
+        dbg("cpu mlogits", rlogits.data(), n_expert);
+      }
+      if (!gemv(gi, h.data(), rlogits.data())) return false;
+      if (debug_dump() && l == 0) {
+        dbg("cpu mlogits", rlogits.data(), n_expert);
+      }
+      float m = -1e30f;
+      for (uint32_t e = 0; e < n_expert; ++e) m = std::fmax(m, rlogits[e]);
+      std::vector<float> probs(n_expert);
+      float psum = 0.0f;
+      for (uint32_t e = 0; e < n_expert; ++e) {
+        probs[e] = std::exp(rlogits[e] - m);
+        psum += probs[e];
+      }
+      /* normalize FIRST (llama.cpp ggml_soft_max), then the top-k weights
+       * renormalize over the selection -- dividing already-normalized
+       * probs by the raw-exp sum was the P3.1 bug: weights summed to
+       * ~0.03 instead of 1.0. */
+      for (uint32_t e = 0; e < n_expert; ++e) probs[e] /= psum;
+      std::vector<uint32_t> ids(topk);
+      std::vector<float> wts(topk);
+      std::vector<char> taken(n_expert, 0);
+      float wsum = 0.0f;
+      for (uint32_t s = 0; s < topk; ++s) {
+        uint32_t best = n_expert;
+        for (uint32_t e = 0; e < n_expert; ++e) {
+          if (!taken[e] && (best == n_expert || probs[e] > probs[best])) best = e;
+        }
+        taken[best] = 1;
+        ids[s] = best;
+        wts[s] = probs[best];
+        wsum += probs[best];
+      }
+      for (uint32_t s = 0; s < topk; ++s) wts[s] /= wsum;
+      if (debug_dump() && l == 0) {
+        std::fprintf(stderr, "  cpu moe0 ids:");
+        for (uint32_t s = 0; s < topk; ++s) {
+          std::fprintf(stderr, " %u(%.4f)", ids[s], wts[s]);
+        }
+        std::fprintf(stderr, "\n");
+      }
+      /* expert slices: expert-major [k, rows, n_expert] */
+      std::fill(o.begin(), o.end(), 0.0f);
+      std::vector<float> egate(effn), eup(effn), eact(effn), edown(hidden64);
+      for (uint32_t s = 0; s < topk; ++s) {
+        const uint64_t k_g = ge->dims[0], rows_g = ge->dims[1];
+        const uint64_t k_u = ue->dims[0], rows_u = ue->dims[1];
+        const uint64_t k_d = de->dims[0], rows_d = de->dims[1];
+        if (!gemv_exp(ge, ids[s], k_g, rows_g, h.data(), egate.data())) return false;
+        if (!gemv_exp(ue, ids[s], k_u, rows_u, h.data(), eup.data())) return false;
+        for (uint64_t i = 0; i < effn; ++i) {
+          eact[i] = eup[i] * (egate[i] / (1.0f + std::exp(-double(egate[i]))));
+        }
+        if (!gemv_exp(de, ids[s], k_d, rows_d, eact.data(), edown.data())) return false;
+        for (uint64_t i = 0; i < hidden64; ++i) o[i] += wts[s] * edown[i];
+      }
+    } else {
+      if (!gemv(fg, h.data(), gate.data())) return false;
+      if (!gemv(fu, h.data(), up.data())) return false;
+      for (uint64_t i = 0; i < ffn64; ++i) {
+        act[i] = up[i] * (gate[i] / (1.0f + std::exp(-double(gate[i]))));
+      }
+      if (!gemv(fd, act.data(), o.data())) return false;
     }
-    if (!gemv(fd, act.data(), o.data())) return false;
     for (uint64_t i = 0; i < hidden64; ++i) x[i] += o[i];
 
     if (snap) snap->push_back(x);

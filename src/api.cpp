@@ -220,6 +220,8 @@ amg_model *amg_init(const amg_config *cfg, amg_status *status_out) {
       "amg_add_f32",           "amg_swiglu_f32",    "amg_kv_write_f32",
       "amg_attn_scores_f32",    "amg_attn_softmax_f32", "amg_attn_av_f32", "amg_gemm_q8_0_m", "amg_gemm_q4_k_m", "amg_gemm_q6_k_m", "amg_attn_scores_m", "amg_attn_softmax_m", "amg_attn_av_m", "amg_rope_m_f32", "amg_kv_write_m_f32", "amg_gemv_f16", "amg_gemm_f16_m",
       "amg_gemv_q8_0",         "amg_gemv_q4_k",     "amg_gemv_q6_k",
+      "amg_gemv_f32", "amg_moe_topk_f32", "amg_moe_gateup_q4k", "amg_moe_down_q6k", "amg_moe_down_q4k",
+      "amg_moe_combine",
       "amg_dequant_q8_0",      "amg_dequant_q4_k",  "amg_dequant_q6_k",
   };
   for (const char *k : kForwardKernels) {

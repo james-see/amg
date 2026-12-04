@@ -118,7 +118,8 @@ int main() {
       "amg_dequant_q8_0", "amg_dequant_q4_k", "amg_dequant_q6_k",
       "amg_gemv_q8_0", "amg_gemv_q4_k", "amg_gemv_q6_k",
       "amg_gemm_q8_0_m", "amg_gemm_q4_k_m", "amg_gemm_q6_k_m",
-      "amg_gemv_f16", "amg_gemm_f16_m",
+      "amg_gemv_f16", "amg_gemm_f16_m", "amg_gemv_f32",
+      "amg_moe_topk_f32", "amg_moe_gateup_q4k", "amg_moe_down_q6k", "amg_moe_down_q4k", "amg_moe_combine",
       "amg_rmsnorm_f32", "amg_rope_neox_f32", "amg_swiglu_f32",
       "amg_add_f32", "amg_rmsnorm_multi_f32", "amg_attn_gqa_simple_f32",
       "amg_kv_write_f32",
@@ -676,6 +677,98 @@ int main() {
     ctx.buffer_release(xb);
     ctx.buffer_release(yb);
   }
+
+    /* MoE kernels at the 30B shapes (AMG_BENCH_MOE): gate/up [2048,768,128]
+     * q4_k, down [768,2048,128] q6_k, 8 slots. */
+    if (getenv("AMG_BENCH_MOE") && getenv("AMG_BENCH_MOE")[0] == '1') {
+      const uint64_t k_gu = 2048, rows_gu = 768, n_exp = 128, n_slots = 8;
+      auto raw_gu = random_bytes(rows_gu * (k_gu / 256) * 144 * n_exp);
+      mask_d_scalars(raw_gu, 12, k_gu * n_exp); /* per-expert rows */
+      const uint64_t rep_gu = amg::repacked_row_bytes(12, k_gu);
+      std::vector<uint8_t> w_gu(rep_gu * rows_gu * n_exp);
+      for (uint64_t e = 0; e < n_exp; ++e) {
+        for (uint64_t r = 0; r < rows_gu; ++r) {
+          amg::repack_row(12,
+                          raw_gu.data() + (e * rows_gu + r) * (k_gu / 256) * 144,
+                          w_gu.data() + (e * rows_gu + r) * rep_gu, k_gu);
+        }
+      }
+      const uint64_t k_dn = 768, rows_dn = 2048;
+      auto raw_dn = random_bytes(rows_dn * (k_dn / 256) * 210 * n_exp);
+      mask_d_scalars(raw_dn, 14, k_dn * n_exp);
+      const uint64_t rep_dn = amg::repacked_row_bytes(14, k_dn);
+      std::vector<uint8_t> w_dn(rep_dn * rows_dn * n_exp);
+      for (uint64_t e = 0; e < n_exp; ++e) {
+        for (uint64_t r = 0; r < rows_dn; ++r) {
+          amg::repack_row(14,
+                          raw_dn.data() + (e * rows_dn + r) * (k_dn / 256) * 210,
+                          w_dn.data() + (e * rows_dn + r) * rep_dn, k_dn);
+        }
+      }
+      const auto xin = random_floats(k_gu, -0.5f, 0.5f);
+      const auto actin = random_floats(n_slots * k_dn, -0.5f, 0.5f);
+      std::vector<int32_t> ids8(n_slots);
+      for (uint32_t s = 0; s < n_slots; ++s) ids8[s] = int32_t((s * 17) % 128);
+      const uint64_t wg = ctx.buffer_create(w_gu.size(), w_gu.data(), &err);
+      const uint64_t wd = ctx.buffer_create(w_dn.size(), w_dn.data(), &err);
+      const uint64_t xg = ctx.buffer_create(k_gu * 4, xin.data(), &err);
+      const uint64_t xa = ctx.buffer_create(n_slots * k_dn * 4, actin.data(), &err);
+      const uint64_t idb = ctx.buffer_create(ids8.size() * 4, ids8.data(), &err);
+      const uint64_t yg = ctx.buffer_create(n_slots * rows_gu * 4, nullptr, &err);
+      const uint64_t yd = ctx.buffer_create(n_slots * rows_dn * 4, nullptr, &err);
+      uint32_t kg = uint32_t(k_gu), rg = uint32_t(rows_gu), ns = n_slots;
+      uint64_t slice_g = rep_gu * rows_gu;
+      uint32_t kd = uint32_t(k_dn), rd = uint32_t(rows_dn);
+      uint64_t slice_d = rep_dn * rows_dn;
+      /* dispatch a stack of 48 identical kernels per command buffer --
+       * single-call runs are launch-latency-bound and underreport */
+      const int stack = 48;
+      auto bench_moe = [&](const char *name, auto &&make_dispatch) {
+        std::vector<amg::KernelDispatch> q;
+        for (int i = 0; i < stack; ++i) make_dispatch(q);
+        ctx.kernel_run_batch(q, &err); /* warmup */
+        double gpu_s = 0.0;
+        ctx.kernel_run_batch(q, &err, &gpu_s);
+        const double ms = gpu_s * 1e3 / stack;
+        std::printf("  %-22s %7.3f ms/call (48-deep batch)\n", name, ms);
+        return ms;
+      };
+      const double gu_mb = double(n_slots) * 2 * (rep_gu * rows_gu) / 1e6;
+      const double dn_mb = double(n_slots) * (rep_dn * rows_dn) / 1e6;
+      std::printf("moe shapes: gate/up q4_k [2048,768]x%llu (%.1f MB active), "
+                  "down q6_k [768,2048]x%llu (%.1f MB active)\n",
+                  (unsigned long long)n_slots, gu_mb,
+                  (unsigned long long)n_slots, dn_mb);
+      auto bytes_arg = [](const void *p, size_t n) {
+        const uint8_t *b = static_cast<const uint8_t *>(p);
+        return std::vector<uint8_t>(b, b + n);
+      };
+      const double t_gu = bench_moe("amg_moe_gateup_q4k", [&](std::vector<amg::KernelDispatch> &q) {
+        q.push_back(amg::KernelDispatch{"amg_moe_gateup_q4k",
+                                        {wg, wg, xg, idb, yg, yg},
+                                        {},
+                                        {bytes_arg(&kg, 4), bytes_arg(&rg, 4),
+                                         bytes_arg(&ns, 4), bytes_arg(&slice_g, 8)},
+                                        uint64_t((n_slots * rows_gu + 1) / 2) * 64, 64});
+      });
+      const double t_dn = bench_moe("amg_moe_down_q6k", [&](std::vector<amg::KernelDispatch> &q) {
+        q.push_back(amg::KernelDispatch{"amg_moe_down_q6k",
+                                        {wd, xa, idb, yd},
+                                        {},
+                                        {bytes_arg(&kd, 4), bytes_arg(&rd, 4),
+                                         bytes_arg(&ns, 4), bytes_arg(&slice_d, 8)},
+                                        uint64_t((n_slots * rows_dn + 1) / 2) * 64, 64});
+      });
+      std::printf("  gateup: %.1f GB/s | down: %.1f GB/s\n",
+                  gu_mb / 1e3 / (t_gu / 1e3), dn_mb / 1e3 / (t_dn / 1e3));
+      ctx.buffer_release(wg);
+      ctx.buffer_release(wd);
+      ctx.buffer_release(xg);
+      ctx.buffer_release(xa);
+      ctx.buffer_release(idb);
+      ctx.buffer_release(yg);
+      ctx.buffer_release(yd);
+    }
 
   if (g_failures) {
     std::fprintf(stderr, "test_kernels: %d check(s) failed\n", g_failures);
