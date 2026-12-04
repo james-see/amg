@@ -284,17 +284,19 @@ bool forward_once(const ModelGraph &g, const ModelHyperparams &hp,
     if (!gemv(attn_k, L.h, L.k)) return false;
     if (!gemv(attn_v, L.h, L.v)) return false;
 
-    rmsnorm_qk(attn_q_norm, L.q, nq);
-    rmsnorm_qk(attn_k_norm, L.k, nkv);
-
-    push("amg_rope_neox_f32", {aid}, {A + L.q},
-         {bytes(rope_q, 8), bytes(&posf, 4), bytes(&theta, 4)},
-         uint64_t(nq) * (hd / 2), 64);
-    note(ForwardQueue::kPosF32, 1);
-    push("amg_rope_neox_f32", {aid}, {A + L.k},
-         {bytes(rope_k, 8), bytes(&posf, 4), bytes(&theta, 4)},
-         uint64_t(nkv) * (hd / 2), 64);
-    note(ForwardQueue::kPosF32, 1);
+    /* P3.2: fused per-head qk-norm + rope (was 2 norm + 2 rope dispatches).
+     * NOTE: the kernel assumes hd == 128 (4 simdgroup partial sums). */
+    {
+      const uint32_t qk_cfg[4] = {nq, nkv, hd, 0};
+      const float eps = float(hp.rms_eps);
+      push("amg_qknorm_rope_f32", {aid, aid, aid, aid},
+           {A + L.q, A + L.k, W + attn_q_norm->arena_offset,
+            W + attn_k_norm->arena_offset},
+           {bytes(qk_cfg, 16), bytes(&eps, 4), bytes(&posf, 4),
+            bytes(&theta, 4)},
+           uint64_t(nq + nkv) * hd, hd);
+    }
+    note(ForwardQueue::kPosF32, 2);
 
     /* KV write, on-GPU (P2: no CPU work inside the step) */
     push("amg_kv_write_f32", {aid, aid, aid, aid},

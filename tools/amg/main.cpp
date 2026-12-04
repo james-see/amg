@@ -855,7 +855,7 @@ static int cmd_fwdcmp_batch(const char *path, const char *ptext) {
     return 1;
   }
   const char *kernels[] = {
-      "amg_rmsnorm_multi_f32", "amg_rope_neox_f32", "amg_attn_gqa_simple_f32",
+      "amg_rmsnorm_multi_f32", "amg_rope_neox_f32", "amg_attn_gqa_simple_f32", "amg_qknorm_rope_f32",
       "amg_add_f32",           "amg_swiglu_f32",    "amg_kv_write_f32",
       "amg_gemv_q8_0",         "amg_gemv_q4_k",     "amg_gemv_q6_k", "amg_gemv_f16",
       "amg_gemv_f32", "amg_moe_topk_f32", "amg_moe_gateup_q4k", "amg_moe_down_q6k", "amg_moe_down_q4k", "amg_moe_combine",
@@ -995,7 +995,7 @@ static int cmd_fwdcmp_full(const char *path, const char *ptext) {
     return 1;
   }
   const char *kernels[] = {
-      "amg_rmsnorm_multi_f32", "amg_rope_neox_f32", "amg_attn_gqa_simple_f32",
+      "amg_rmsnorm_multi_f32", "amg_rope_neox_f32", "amg_attn_gqa_simple_f32", "amg_qknorm_rope_f32",
       "amg_add_f32",           "amg_swiglu_f32",    "amg_kv_write_f32",
       "amg_attn_scores_f32",    "amg_attn_softmax_f32", "amg_attn_av_f32",
       "amg_gemv_q8_0",         "amg_gemv_q4_k",     "amg_gemv_q6_k", "amg_gemv_f16",

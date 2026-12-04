@@ -120,7 +120,7 @@ int main() {
       "amg_gemm_q8_0_m", "amg_gemm_q4_k_m", "amg_gemm_q6_k_m",
       "amg_gemv_f16", "amg_gemm_f16_m", "amg_gemv_f32",
       "amg_moe_topk_f32", "amg_moe_gateup_q4k", "amg_moe_down_q6k", "amg_moe_down_q4k", "amg_moe_combine",
-      "amg_rmsnorm_f32", "amg_rope_neox_f32", "amg_swiglu_f32",
+      "amg_rmsnorm_f32", "amg_rope_neox_f32", "amg_swiglu_f32", "amg_qknorm_rope_f32",
       "amg_add_f32", "amg_rmsnorm_multi_f32", "amg_attn_gqa_simple_f32",
       "amg_kv_write_f32",
   };

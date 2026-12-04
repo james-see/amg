@@ -1581,3 +1581,60 @@ kernel void amg_moe_combine(const device float *outs [[buffer(0)]],
     }
     y[t] = acc;
 }
+
+/* ---- P3.2 fused attention pieces ---------------------------------------- */
+
+/* Per-head RMSNorm (shared [hd] weight) + neox rope at pos, fused for the
+ * Q and K buffers of one layer: replaces 2 norm + 2 rope dispatches.
+ * One threadgroup of hd threads per head; heads 0..nq-1 = Q, then K. */
+kernel void amg_qknorm_rope_f32(device float *q [[buffer(0)]],
+                                device float *k [[buffer(1)]],
+                                const device float *qw [[buffer(2)]],
+                                const device float *kw [[buffer(3)]],
+                                constant uint4 &cfg [[buffer(4)]], /* nq, nkv, hd, 0 */
+                                constant float &eps [[buffer(5)]],
+                                constant float &posf [[buffer(6)]],
+                                constant float &theta [[buffer(7)]],
+                                uint gid [[thread_position_in_grid]],
+                                uint lane [[thread_position_in_threadgroup]],
+                                uint lsid [[thread_index_in_simdgroup]]) {
+    const uint nq = cfg.x, nkv = cfg.y, hd = cfg.z;
+    const uint nheads = nq + nkv;
+    const uint h = gid / hd;
+    if (h >= nheads) return;
+    const uint i = gid % hd;
+    const bool is_q = h < nq;
+    device float *v = is_q ? (q + (size_t)h * hd) : (k + (size_t)(h - nq) * hd);
+    const device float *w = is_q ? qw : kw;
+    /* per-head rmsnorm: one element per lane */
+    const float xi = v[i];
+    const float ss = simd_sum(xi * xi); /* hd == 32*n warps? hd=128, lanes=32 */
+    /* cross-warp: only correct when hd == threadgroup size / simd width * ...
+     * NOTE: requires hd == 128 == 4 warps; reduce via threadgroup memory */
+    threadgroup float warp_ss[4];
+    if (i % 32 == 0) warp_ss[i / 32] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup float total;
+    if (lane == 0) {
+        float t = 0.0f;
+        for (uint wj = 0; wj < hd / 32; ++wj) t += warp_ss[wj];
+        total = t;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float xn = xi * rsqrt(total / float(hd) + eps) * w[i];
+    /* neox rope on pairs (i, i + hd/2) */
+    if (i < hd / 2) {
+        const float freq = powr(theta, -2.0f * float(i) / float(hd));
+        const float p = posf * freq;
+        const float f0 = cos(p);
+        const float f1 = sin(p);
+        const uint i0 = i;
+        const uint i1 = i + hd / 2;
+        const float x0 = xn;
+        const float x1 = v[i1] * rsqrt(total / float(hd) + eps) *
+                         (is_q ? qw[i1] : kw[i1]);
+        v[i0] = x0 * f0 - x1 * f1;
+        v[i1] = x0 * f1 + x1 * f0;
+    }
+}
+
