@@ -42,6 +42,9 @@ static void usage() {
       "                                            BPE tokenization debug\n"
       "  amg chat <file.gguf> --prompt \"...\" [--max-tokens N]\n"
       "                  [--max-ctx N] [--quiet]   greedy generation\n"
+      "  amg specc <target.gguf> <draft.gguf> --prompt \"...\" [--k N]\n"
+      "                  [--max-tokens N] [--max-ctx N] [--check] [--quiet]\n"
+      "                                            speculative decoding (P4)\n"
       "  amg version\n");
 }
 
@@ -480,6 +483,267 @@ static int cmd_chat(const char *path, const char *prompt, uint32_t max_tokens,
   return 0;
 }
 
+/* ---- P4: speculative decoding driver ------------------------------------
+ *
+ * A small draft model proposes K greedy tokens per round; the target
+ * verifies them in ONE batched pass over [last, d1..dK] (M = K+1). Verify
+ * row m is the target's distribution for position n+m, so greedy
+ * acceptance is: take the longest prefix of drafts matching the target's
+ * argmax chain, then commit the correction/bonus token. Every round
+ * commits at least one token (the correction), so the target never runs
+ * a separate decode step.
+ *
+ * KV rollback is a position-counter reset: rejected slots are overwritten
+ * by the next round's writes (both models re-write their anchor position).
+ *
+ * `--check` re-runs plain greedy decode on the same prompt and requires
+ * the token streams to match EXACTLY (greedy spec == greedy plain).
+ */
+static int cmd_specc(const char *target_path, const char *draft_path,
+                     const char *prompt, uint32_t max_tokens, uint32_t k,
+                     bool check, bool quiet, uint32_t max_ctx) {
+  if (k == 0 || k + 1 > 8) {
+    std::fprintf(stderr, "amg specc: --k must be 1..7 (verify batch = k+1 <= 8)\n");
+    return 2;
+  }
+  std::string err;
+  amg::GgufFile f = amg::gguf_parse(target_path, &err);
+  if (!f.version()) {
+    std::fprintf(stderr, "amg specc: %s\n", err.c_str());
+    return 1;
+  }
+  amg::Tokenizer tok;
+  if (!tok.build(f, &err)) {
+    std::fprintf(stderr, "amg specc: %s\n", err.c_str());
+    return 1;
+  }
+
+  amg_config tcfg{}, dcfg{};
+  tcfg.model_path = target_path;
+  tcfg.max_context_tokens = max_ctx;
+  dcfg.model_path = draft_path;
+  dcfg.max_context_tokens = max_ctx;
+  amg_status st = AMG_OK;
+  amg_model *tm = amg_init(&tcfg, &st);
+  if (!tm) {
+    std::fprintf(stderr, "amg specc: target: %s\n", amg_status_string(st));
+    return 1;
+  }
+  amg_model *dm = amg_init(&dcfg, &st);
+  if (!dm) {
+    std::fprintf(stderr, "amg specc: draft: %s\n", amg_status_string(st));
+    amg_free(tm);
+    return 1;
+  }
+  amg_model_info tinfo{};
+  amg_model_get_info(tm, &tinfo);
+  amg_model_info dinfo{};
+  amg_model_get_info(dm, &dinfo);
+  if (dinfo.vocab_size != tok.vocab_size()) {
+    std::fprintf(stderr,
+                  "amg specc: draft vocab (%u) != target tokenizer vocab (%u)\n",
+                  dinfo.vocab_size, tok.vocab_size());
+    amg_free(dm);
+    amg_free(tm);
+    return 1;
+  }
+
+  const std::string text =
+      std::string("<|im_start|>user\n") + prompt +
+      "<|im_end|>\n<|im_start|>assistant\n";
+  std::vector<int32_t> ids = tok.encode(text);
+  if (!quiet) {
+    std::fprintf(stderr,
+                 "amg specc: prompt %zu tokens, K=%u, target %u layers / "
+                 "draft %u layers\n",
+                 ids.size(), k, tinfo.n_layers, dinfo.n_layers);
+  }
+
+  const uint32_t vocab = tok.vocab_size();
+  auto argmax = [&](const float *lg) -> int32_t {
+    int32_t best = 0;
+    float bv = lg[0];
+    for (uint32_t i = 1; i < vocab; ++i) {
+      if (lg[i] > bv) {
+        bv = lg[i];
+        best = int32_t(i);
+      }
+    }
+    return best;
+  };
+  const int32_t eos = tok.eos_id();
+
+  auto prefill = [&](amg_model *m, amg_result *r) -> bool {
+    amg_step step{AMG_STEP_PREFILL, ids.data(), uint32_t(ids.size()), 0};
+    return amg_execute(m, &step) == AMG_OK && amg_synchronize(m, r) == AMG_OK;
+  };
+  amg_result tres{}, dres{};
+  if (!prefill(tm, &tres) || !prefill(dm, &dres)) {
+    std::fprintf(stderr, "amg specc: prefill failed\n");
+    amg_free(dm);
+    amg_free(tm);
+    return 1;
+  }
+
+  /* Loop state: n committed tokens (positions 0..n-1), last = token at
+   * position n-1. Both KV caches are valid through position n-1. */
+  uint32_t n = uint32_t(ids.size());
+  int32_t last = ids.back();
+
+  std::vector<int32_t> emitted;
+  uint32_t rounds = 0, accepted_total = 0;
+  double draft_secs = 0.0, verify_secs = 0.0;
+  double draft_gpu_secs = 0.0, verify_gpu_secs = 0.0;
+  bool hit_eos = false;
+
+  const auto t0 = std::chrono::steady_clock::now();
+  while (emitted.size() < max_tokens && !hit_eos) {
+    /* 1. Draft chain: K greedy proposals. The draft processes
+     *    [last, d1..d_{K-1}] at positions [n-1 .. n+K-2] (K steps) --
+     *    re-processing `last` at n-1 is an identical KV rewrite. */
+    std::vector<int32_t> props;
+    props.reserve(k);
+    {
+      const auto d0 = std::chrono::steady_clock::now();
+      int32_t anchor = last;
+      uint32_t dpos = n - 1;
+      for (uint32_t i = 0; i < k; ++i) {
+        amg_step stp{AMG_STEP_DECODE, &anchor, 1, dpos};
+        if (amg_execute(dm, &stp) != AMG_OK ||
+            amg_synchronize(dm, &dres) != AMG_OK) {
+          std::fprintf(stderr, "amg specc: draft step failed at pos %u\n", dpos);
+          amg_free(dm);
+          amg_free(tm);
+          return 1;
+        }
+        double dg = 0.0;
+        amg_last_gpu_seconds(dm, &dg);
+        draft_gpu_secs += dg;
+        anchor = argmax(dres.logits);
+        props.push_back(anchor);
+        ++dpos;
+      }
+      draft_secs +=
+          std::chrono::duration<double>(std::chrono::steady_clock::now() - d0)
+              .count();
+    }
+
+    /* 2. Verify: target checks [last, d1..dK] at [n-1 .. n+K-1]. */
+    std::vector<int32_t> batch;
+    batch.reserve(k + 1);
+    batch.push_back(last);
+    batch.insert(batch.end(), props.begin(), props.end());
+    {
+      const auto v0 = std::chrono::steady_clock::now();
+      double gpu_t = 0.0;
+      amg_step stp{AMG_STEP_SPEC_VERIFY, batch.data(), k + 1, n - 1};
+      if (amg_execute(tm, &stp) != AMG_OK ||
+          amg_synchronize(tm, &tres) != AMG_OK) {
+        std::fprintf(stderr, "amg specc: verify failed at pos %u\n", n - 1);
+        amg_free(dm);
+        amg_free(tm);
+        return 1;
+      }
+      amg_last_gpu_seconds(tm, &gpu_t);
+      verify_secs +=
+          std::chrono::duration<double>(std::chrono::steady_clock::now() - v0)
+              .count();
+      verify_gpu_secs += gpu_t;
+    }
+
+    /* 3. Greedy prefix acceptance: row m is the target's dist for
+     *    position n+m; d_{j+1} (props[j]) is accepted iff it equals
+     *    argmax(row j). All match -> j = K, bonus = argmax(row K). */
+    std::vector<int32_t> tgt(k + 1);
+    for (uint32_t m = 0; m <= k; ++m) {
+      tgt[m] = argmax(tres.logits + uint64_t(m) * vocab);
+    }
+    uint32_t j = 0;
+    while (j < k && props[j] == tgt[j]) ++j;
+
+    /* 4. Commit d1..dj then the correction/bonus tgt[j]. */
+    for (uint32_t i = 0; i < j && !hit_eos; ++i) {
+      emitted.push_back(props[i]);
+      if (props[i] == eos) hit_eos = true;
+    }
+    if (!hit_eos) {
+      emitted.push_back(tgt[j]);
+      if (tgt[j] == eos) hit_eos = true;
+    }
+    accepted_total += j;
+    last = tgt[j];
+    n += j + 1;
+    ++rounds;
+    if (emitted.size() > max_tokens) emitted.resize(max_tokens);
+  }
+  const auto t1 = std::chrono::steady_clock::now();
+  const double secs = std::chrono::duration<double>(t1 - t0).count();
+
+  const std::string out_text = tok.decode(emitted);
+  std::printf("%s\n", out_text.c_str());
+  std::fprintf(stderr,
+               "\n[specc: %zu tokens in %.2fs -> %.1f tok/s | rounds=%u "
+               "accepted/round=%.2f draft=%.0f%% verify=%.0f%%]\n"
+               "[  draft: %.2f s wall (%.1f ms/step gpu) | verify: %.2f s "
+               "wall (%.1f ms/round gpu)]\n",
+               emitted.size(), secs,
+               emitted.size() > 0 ? emitted.size() / secs : 0.0,
+               rounds, rounds > 0 ? double(accepted_total) / rounds : 0.0,
+               secs > 0 ? 100.0 * draft_secs / secs : 0.0,
+               secs > 0 ? 100.0 * verify_secs / secs : 0.0,
+               draft_secs,
+               rounds > 0 && k > 0
+                   ? 1e3 * draft_gpu_secs / (rounds * k) : 0.0,
+               verify_secs,
+               rounds > 0 ? 1e3 * verify_gpu_secs / rounds : 0.0);
+
+  /* --check: plain greedy decode on the same target must produce the exact
+   * same token stream (greedy spec == greedy plain by construction). */
+  int rc = 0;
+  if (check && !emitted.empty()) {
+    if (!prefill(tm, &tres)) {
+      std::fprintf(stderr, "amg specc: check prefill failed\n");
+      rc = 1;
+    } else {
+      std::vector<int32_t> plain;
+      int32_t next = argmax(tres.logits);
+      uint32_t pos = uint32_t(ids.size());
+      while (plain.size() < emitted.size()) {
+        plain.push_back(next);
+        if (next == eos) break;
+        amg_step stp{AMG_STEP_DECODE, &next, 1, pos};
+        if (amg_execute(tm, &stp) != AMG_OK ||
+            amg_synchronize(tm, &tres) != AMG_OK) {
+          std::fprintf(stderr, "amg specc: check decode failed at pos %u\n", pos);
+          rc = 1;
+          break;
+        }
+        ++pos;
+        next = argmax(tres.logits);
+      }
+      if (rc == 0) {
+        size_t i = 0;
+        while (i < plain.size() && i < emitted.size() && plain[i] == emitted[i]) ++i;
+        if (i == emitted.size() && plain.size() == emitted.size()) {
+          std::fprintf(stderr, "[check: %zu tokens MATCH plain greedy]\n", i);
+        } else {
+          std::fprintf(stderr,
+                       "[check: DIFF at token %zu: spec=%d '%s' vs plain=%d '%s']\n",
+                       i, i < emitted.size() ? emitted[i] : -1,
+                       i < emitted.size() ? tok.token_text(emitted[i]).c_str() : "",
+                       i < plain.size() ? plain[i] : -1,
+                       i < plain.size() ? tok.token_text(plain[i]).c_str() : "");
+          rc = 1;
+        }
+      }
+    }
+  }
+
+  amg_free(dm);
+  amg_free(tm);
+  return rc;
+}
+
 static int cmd_fwdcmp(const char *path, const char *ptext, uint32_t gen_tokens) {
   /* gen mode: CPU greedy generation (for semantic experiments) */
   std::string err;
@@ -578,10 +842,10 @@ static int cmd_fwdcmp_batch(const char *path, const char *ptext) {
   const char *kernels[] = {
       "amg_rmsnorm_multi_f32", "amg_rope_neox_f32", "amg_attn_gqa_simple_f32",
       "amg_add_f32",           "amg_swiglu_f32",    "amg_kv_write_f32",
-      "amg_gemv_q8_0",         "amg_gemv_q4_k",     "amg_gemv_q6_k",
+      "amg_gemv_q8_0",         "amg_gemv_q4_k",     "amg_gemv_q6_k", "amg_gemv_f16",
       "amg_gemm_q8_0_m",       "amg_gemm_q4_k_m",   "amg_gemm_q6_k_m",
       "amg_attn_scores_m",     "amg_attn_softmax_m", "amg_attn_av_m",
-      "amg_rope_m_f32",        "amg_kv_write_m_f32",
+      "amg_rope_m_f32",        "amg_kv_write_m_f32", "amg_gemv_f16", "amg_gemm_f16_m",
       "amg_dequant_q8_0",      "amg_dequant_q4_k",  "amg_dequant_q6_k",
   };
   if (!ctx.metallib_load(amg::embedded::metallib, amg::embedded::metallib_len,
@@ -633,12 +897,27 @@ static int cmd_fwdcmp_batch(const char *path, const char *ptext) {
 
   /* GPU batch verify pass over the same tokens. */
   const auto t0 = std::chrono::steady_clock::now();
+  double gpu_secs = 0.0;
   if (!amg::forward_batch(g, hp, ctx, arena, ctx.arena_buffer_id(), L,
-                          batch.data(), M, start, &err)) {
+                          batch.data(), M, start, &err, &gpu_secs)) {
     std::fprintf(stderr, "amg fwdcmp: batch: %s\n", err.c_str());
     return 1;
   }
   const auto t1 = std::chrono::steady_clock::now();
+  /* second run (warm): isolates first-GPU-touch page-fault costs */
+  double gpu_secs2 = 0.0;
+  {
+    const auto t2 = std::chrono::steady_clock::now();
+    if (!amg::forward_batch(g, hp, ctx, arena, ctx.arena_buffer_id(), L,
+                            batch.data(), M, start, &err, &gpu_secs2)) {
+      std::fprintf(stderr, "amg fwdcmp: batch2: %s\n", err.c_str());
+      return 1;
+    }
+    const auto t3 = std::chrono::steady_clock::now();
+    std::printf("batch pass 2: %u tokens, %.1f ms wall (%.1f ms GPU)\n", M,
+                std::chrono::duration<double, std::milli>(t3 - t2).count(),
+                gpu_secs2 * 1e3);
+  }
 
   int fails = 0;
   for (uint32_t m = 0; m < M; ++m) {
@@ -662,8 +941,9 @@ static int cmd_fwdcmp_batch(const char *path, const char *ptext) {
                 g_best, c_best, ok ? "" : "  <-- DIVERGENT");
     if (!ok) ++fails;
   }
-  std::printf("batch pass: %u tokens, %.1f ms GPU-side queue+run\n", M,
-              std::chrono::duration<double, std::milli>(t1 - t0).count());
+  std::printf("batch pass: %u tokens, %.1f ms wall (%.1f ms GPU)\n", M,
+              std::chrono::duration<double, std::milli>(t1 - t0).count(),
+              gpu_secs * 1e3);
   if (fails) {
     std::printf("%d/%u positions divergent\n", fails, M);
     return 1;
@@ -702,7 +982,7 @@ static int cmd_fwdcmp_full(const char *path, const char *ptext) {
       "amg_rmsnorm_multi_f32", "amg_rope_neox_f32", "amg_attn_gqa_simple_f32",
       "amg_add_f32",           "amg_swiglu_f32",    "amg_kv_write_f32",
       "amg_attn_scores_f32",    "amg_attn_softmax_f32", "amg_attn_av_f32",
-      "amg_gemv_q8_0",         "amg_gemv_q4_k",     "amg_gemv_q6_k",
+      "amg_gemv_q8_0",         "amg_gemv_q4_k",     "amg_gemv_q6_k", "amg_gemv_f16",
       "amg_dequant_q8_0",      "amg_dequant_q4_k",  "amg_dequant_q6_k",
   };
   for (const char *k : kernels) {
@@ -979,6 +1259,34 @@ int main(int argc, char **argv) {
       return 2;
     }
     return cmd_chat(path, prompt, max_tokens, max_ctx, quiet);
+  }
+  if (cmd == "specc" && argc >= 4) {
+    const char *prompt = nullptr;
+    uint32_t max_tokens = 128, max_ctx = 2048, k = 4;
+    bool check = false, quiet = false;
+    for (int a = 4; a < argc; ++a) {
+      const std::string opt = argv[a];
+      if (opt == "--prompt" && a + 1 < argc) prompt = argv[++a];
+      else if (opt == "--max-tokens" && a + 1 < argc)
+        max_tokens = uint32_t(std::strtoul(argv[++a], nullptr, 10));
+      else if (opt == "--max-ctx" && a + 1 < argc)
+        max_ctx = uint32_t(std::strtoul(argv[++a], nullptr, 10));
+      else if (opt == "--k" && a + 1 < argc)
+        k = uint32_t(std::strtoul(argv[++a], nullptr, 10));
+      else if (opt == "--check") check = true;
+      else if (opt == "--quiet") quiet = true;
+      else {
+        std::fprintf(stderr, "amg specc: unknown option '%s'\n", opt.c_str());
+        return 2;
+      }
+    }
+    if (!prompt) {
+      std::fprintf(stderr,
+                   "amg specc: --prompt is required\n");
+      return 2;
+    }
+    return cmd_specc(argv[2], argv[3], prompt, max_tokens, k, check, quiet,
+                     max_ctx);
   }
   if (cmd == "version") {
     std::printf("amg 0.1.0 (P0)\n");

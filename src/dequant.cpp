@@ -193,6 +193,14 @@ uint64_t repacked_row_bytes(uint32_t t, uint64_t k) {
 
 void repack_row(uint32_t t, const uint8_t *src, uint8_t *dst, uint64_t k) {
   switch (t) {
+    case 0: /* F32/F16 rows repack as a raw copy (repacked_row_bytes == 0
+     * means the arena keeps the raw layout). Kept explicit so callers
+     * that repack blindly (unit tests) get correct data. */
+      std::memcpy(dst, src, size_t(k) * 4);
+      return;
+    case 1:
+      std::memcpy(dst, src, size_t(k) * 2);
+      return;
     case 8: { /* q8_0: [d padded][qs] */
       const uint64_t nb = k / 32;
       const uint64_t d_pad = align16(nb * 2);

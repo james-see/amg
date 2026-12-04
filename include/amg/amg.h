@@ -55,7 +55,9 @@ typedef struct amg_config {
 typedef enum amg_step_kind {
     AMG_STEP_DECODE = 0,     /* one token through the model */
     AMG_STEP_PREFILL = 1,    /* a chunk of prompt tokens */
-    AMG_STEP_SPEC_VERIFY = 2 /* verify drafted tokens with the target */
+    AMG_STEP_SPEC_VERIFY = 2 /* spec decode: verify K drafted tokens in one
+                                batch; amg_synchronize returns K logits rows
+                                (n_logits == n_tokens) */
 } amg_step_kind;
 
 typedef struct amg_step {

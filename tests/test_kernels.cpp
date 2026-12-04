@@ -3,6 +3,7 @@
  * tolerances mostly cover reduction-order and transcendentals.
  */
 #include <cmath>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <random>
@@ -38,6 +39,46 @@ static std::vector<float> random_floats(size_t n, float lo, float hi) {
   std::vector<float> v(n);
   for (size_t i = 0; i < n; ++i) v[i] = d(rng);
   return v;
+}
+
+/* Random block bytes contain random fp16 d/dmin patterns -- including
+ * NaN/Inf, which poison the dot products and make close_enough's
+ * NaN-vs-NaN comparisons silently vacuous (NaN > tol is false). Mask the
+ * exponent-31 patterns out of the d fields so every row is finite and
+ * every comparison is real. (Subnormals stay: the fp16 decoder must
+ * handle them.) */
+static void mask_d_scalars(std::vector<uint8_t> &blocks, uint32_t type,
+                           uint64_t k) {
+  const uint16_t mask = 0x7BFF; /* keep everything except exp==31 */
+  const uint64_t n = blocks.size();
+  auto mask16 = [&](uint64_t off) {
+    if (off + 1 < n) {
+      const uint16_t v = uint16_t(blocks[off]) | (uint16_t(blocks[off + 1]) << 8);
+      const uint16_t m = v & mask;
+      blocks[off] = uint8_t(m & 0xFF);
+      blocks[off + 1] = uint8_t(m >> 8);
+    }
+  };
+  switch (type) {
+    case 8: { /* 34B blocks: fp16 d at 0 */
+      for (uint64_t b = 0; b * 34 + 1 < n; ++b) mask16(b * 34);
+      break;
+    }
+    case 12: { /* 144B blocks: fp16 d at 0, dmin at 2 */
+      for (uint64_t b = 0; b * 144 + 3 < n; ++b) {
+        mask16(b * 144);
+        mask16(b * 144 + 2);
+      }
+      break;
+    }
+    case 14: { /* 210B blocks: int8 scales at 0..15, fp16 d at 16 */
+      for (uint64_t b = 0; b * 210 + 17 < n; ++b) mask16(b * 210 + 16);
+      break;
+    }
+    default:
+      break;
+  }
+  (void)k;
 }
 
 static bool close_enough(const float *a, const float *b, size_t n, double rel,
@@ -77,6 +118,7 @@ int main() {
       "amg_dequant_q8_0", "amg_dequant_q4_k", "amg_dequant_q6_k",
       "amg_gemv_q8_0", "amg_gemv_q4_k", "amg_gemv_q6_k",
       "amg_gemm_q8_0_m", "amg_gemm_q4_k_m", "amg_gemm_q6_k_m",
+      "amg_gemv_f16", "amg_gemm_f16_m",
       "amg_rmsnorm_f32", "amg_rope_neox_f32", "amg_swiglu_f32",
       "amg_add_f32", "amg_rmsnorm_multi_f32", "amg_attn_gqa_simple_f32",
       "amg_kv_write_f32",
@@ -94,7 +136,8 @@ int main() {
   /* ---- dequant: identical formulas, tiny tolerance ------------------- */
   {
     const uint64_t n = 3200;
-    const auto blocks = random_bytes(n / 32 * 34);
+    auto blocks = random_bytes(n / 32 * 34);
+    mask_d_scalars(blocks, 8, n);
     std::vector<float> ref(n), got(n, 0);
     amg::dequant_q8_0(blocks.data(), n, ref.data());
     const uint64_t bw = ctx.buffer_create(blocks.size(), blocks.data(), &err);
@@ -108,7 +151,8 @@ int main() {
   }
   {
     const uint64_t n = 256 * 37;
-    const auto blocks = random_bytes(n / 256 * 144);
+    auto blocks = random_bytes(n / 256 * 144);
+    mask_d_scalars(blocks, 12, n);
     std::vector<float> ref(n), got(n, 0);
     amg::dequant_q4_k(blocks.data(), n, ref.data());
     const uint64_t bw = ctx.buffer_create(blocks.size(), blocks.data(), &err);
@@ -122,7 +166,8 @@ int main() {
   }
   {
     const uint64_t n = 256 * 29;
-    const auto blocks = random_bytes(n / 256 * 210);
+    auto blocks = random_bytes(n / 256 * 210);
+    mask_d_scalars(blocks, 14, n);
     std::vector<float> ref(n), got(n, 0);
     amg::dequant_q6_k(blocks.data(), n, ref.data());
     const uint64_t bw = ctx.buffer_create(blocks.size(), blocks.data(), &err);
@@ -139,7 +184,8 @@ int main() {
   auto test_gemv = [&](const char *kname, uint32_t type, uint64_t rows,
                        uint64_t k, uint64_t block_bytes, uint64_t block_elems) {
     /* raw random blocks -> repacked GPU layout; ref reads raw. */
-    const auto w_raw = random_bytes(rows * (k / block_elems) * block_bytes);
+    auto w_raw = random_bytes(rows * (k / block_elems) * block_bytes);
+    mask_d_scalars(w_raw, type, k);
     const uint64_t rep_row = amg::repacked_row_bytes(type, k);
     std::vector<uint8_t> w_rep(rep_row * rows);
     for (uint64_t r = 0; r < rows; ++r) {
@@ -149,6 +195,31 @@ int main() {
     const auto x = random_floats(k, -0.5f, 0.5f);
     std::vector<float> ref(rows), got(rows, 0);
     amg::gemv_ref(type, w_raw.data(), rows, k, x.data(), ref.data());
+    /* CPU check of the repacked bytes themselves: dequant_row_repacked
+     * must reproduce the raw dequant exactly (the repack is lossless). */
+    {
+      std::vector<float> raw_row(k), from_rep(k);
+      for (uint64_t r = 0; r < rows; ++r) {
+        amg::dequant_row(type, w_raw.data() + r * (k / block_elems) * block_bytes,
+                         k, raw_row.data());
+        amg::dequant_row_repacked(type, w_rep.data() + r * rep_row, k,
+                                  from_rep.data());
+        for (uint64_t i = 0; i < k; ++i) {
+          /* NaN == NaN is false in IEEE; the lossless check is bitwise. */
+          const bool same =
+              std::memcmp(&raw_row[i], &from_rep[i], 4) == 0 ||
+              (std::isnan(raw_row[i]) && std::isnan(from_rep[i]));
+          if (!same) {
+            std::fprintf(stderr,
+                         "  REPACK mismatch type %u row %llu elem %llu: raw %g rep %g\n",
+                         type, (unsigned long long)r, (unsigned long long)i,
+                         raw_row[i], from_rep[i]);
+            ++g_failures;
+            break;
+          }
+        }
+      }
+    }
     const uint64_t wb = ctx.buffer_create(w_rep.size(), w_rep.data(), &err);
     const uint64_t xb = ctx.buffer_create(k * 4, x.data(), &err);
     const uint64_t yb = ctx.buffer_create(rows * 4, nullptr, &err);
@@ -157,6 +228,7 @@ int main() {
               {{&ku, 4}, {&ru, 4}}, ((rows + 1) / 2) * 64, 64));
     std::memcpy(got.data(), ctx.buffer_contents(yb), rows * 4);
     close_enough(got.data(), ref.data(), rows, 1e-4, kname);
+    /* one-hot probes were here during the uint4-x bug hunt; removed. */
     ctx.buffer_release(wb);
     ctx.buffer_release(xb);
     ctx.buffer_release(yb);
@@ -164,6 +236,33 @@ int main() {
   test_gemv("amg_gemv_q8_0", 8, 17, 3200, 34, 32);
   test_gemv("amg_gemv_q4_k", 12, 13, 1024, 144, 256);
   test_gemv("amg_gemv_q6_k", 14, 9, 768, 210, 256);
+
+  /* ---- F16 gemv (raw pass-through rows; repacked_row_bytes == 0) ------ */
+  {
+    const uint64_t k = 1024, rows = 9; /* qwen3-0.6b attn_v row shape */
+    const auto rb = random_bytes(k * rows * 2);
+    std::vector<uint16_t> hbuf(k * rows);
+    for (uint64_t i = 0; i < k * rows; ++i) {
+      /* random bits minus the NaN/Inf exponent (keeps subnormals: the CPU
+       * ref decoder and the GPU hardware convert must agree on them) */
+      hbuf[i] = (uint16_t(rb[2 * i]) | (uint16_t(rb[2 * i + 1]) << 8)) & 0x7BFF;
+    }
+    const auto x = random_floats(k, -0.5f, 0.5f);
+    std::vector<float> ref(rows), got(rows, 0);
+    amg::gemv_ref(1, reinterpret_cast<const uint8_t *>(hbuf.data()), rows, k,
+                  x.data(), ref.data());
+    const uint64_t wb = ctx.buffer_create(k * rows * 2, hbuf.data(), &err);
+    const uint64_t xb = ctx.buffer_create(k * 4, x.data(), &err);
+    const uint64_t yb = ctx.buffer_create(rows * 4, nullptr, &err);
+    uint32_t ku = uint32_t(k), ru = uint32_t(rows);
+    CHECK(run("amg_gemv_f16", {wb, xb, yb}, {{&ku, 4}, {&ru, 4}},
+              ((rows + 1) / 2) * 64, 64));
+    std::memcpy(got.data(), ctx.buffer_contents(yb), rows * 4);
+    close_enough(got.data(), ref.data(), rows, 1e-4, "amg_gemv_f16");
+    ctx.buffer_release(wb);
+    ctx.buffer_release(xb);
+    ctx.buffer_release(yb);
+  }
 
   /* ---- rmsnorm -------------------------------------------------------- */
   {
@@ -396,7 +495,8 @@ int main() {
     auto test_gemm = [&](const char *kname, uint32_t type, uint64_t rows,
                          uint64_t k, uint64_t block_bytes, uint64_t block_elems,
                          uint32_t m_count) {
-      const auto w_raw = random_bytes(rows * (k / block_elems) * block_bytes);
+      auto w_raw = random_bytes(rows * (k / block_elems) * block_bytes);
+      mask_d_scalars(w_raw, type, k);
       const uint64_t rep_row = amg::repacked_row_bytes(type, k);
       std::vector<uint8_t> w_rep(rep_row * rows);
       for (uint64_t r = 0; r < rows; ++r) {
@@ -434,6 +534,147 @@ int main() {
     test_gemm("amg_gemm_q4_k_m", 12, 7, 2560, 144, 256, 3);
     test_gemm("amg_gemm_q4_k_m", 12, 7, 4096, 144, 256, 3); /* o-proj shape */
     test_gemm("amg_gemm_q6_k_m", 14, 5, 9728, 210, 256, 3); /* down shape */
+
+    /* F16 gemm (raw rows) */
+    {
+      const uint64_t k = 1024, rows = 5;
+      const uint32_t m_count = 3;
+      const auto rb = random_bytes(k * rows * 2);
+      std::vector<uint16_t> hbuf(k * rows);
+      for (uint64_t i = 0; i < k * rows; ++i) {
+        hbuf[i] = (uint16_t(rb[2 * i]) | (uint16_t(rb[2 * i + 1]) << 8)) & 0x7BFF;
+      }
+      std::vector<std::vector<float>> xs;
+      for (uint32_t m = 0; m < m_count; ++m) {
+        xs.push_back(random_floats(k, -0.5f, 0.5f));
+      }
+      std::vector<float> flat_x;
+      for (uint32_t m = 0; m < m_count; ++m) {
+        flat_x.insert(flat_x.end(), xs[m].begin(), xs[m].end());
+      }
+      std::vector<float> ref(m_count * rows), got(m_count * rows, 0);
+      for (uint32_t m = 0; m < m_count; ++m) {
+        amg::gemv_ref(1, reinterpret_cast<const uint8_t *>(hbuf.data()), rows,
+                      k, xs[m].data(), ref.data() + size_t(m) * rows);
+      }
+      const uint64_t wb = ctx.buffer_create(k * rows * 2, hbuf.data(), &err);
+      const uint64_t xb = ctx.buffer_create(flat_x.size() * 4, flat_x.data(), &err);
+      const uint64_t yb = ctx.buffer_create(m_count * rows * 4, nullptr, &err);
+      uint32_t ku = uint32_t(k), ru = uint32_t(rows), mu = m_count;
+      CHECK(run("amg_gemm_f16_m", {wb, xb, yb},
+                {{&ku, 4}, {&ru, 4}, {&mu, 4}}, ((rows + 1) / 2) * 64, 64));
+      std::memcpy(got.data(), ctx.buffer_contents(yb), m_count * rows * 4);
+      close_enough(got.data(), ref.data(), m_count * rows, 1e-4, "amg_gemm_f16_m");
+      ctx.buffer_release(wb);
+      ctx.buffer_release(xb);
+      ctx.buffer_release(yb);
+    }
+  }
+
+  /* ---- micro-bench: gemv vs gemm_m on the real MLP shape (AMG_BENCH_GEMM) */
+  if (getenv("AMG_BENCH_GEMM") && getenv("AMG_BENCH_GEMM")[0] == '1') {
+    const uint64_t rows = 9728, k = 2560;
+    auto w_raw = random_bytes(rows * (k / 256) * 144);
+    mask_d_scalars(w_raw, 12, k);
+    const uint64_t rep_row = amg::repacked_row_bytes(12, k);
+    std::vector<uint8_t> w_rep(rep_row * rows);
+    for (uint64_t r = 0; r < rows; ++r) {
+      amg::repack_row(12, w_raw.data() + r * (k / 256) * 144,
+                      w_rep.data() + r * rep_row, k);
+    }
+    const uint64_t wb = ctx.buffer_create(w_rep.size(), w_rep.data(), &err);
+    const uint64_t xb =
+        ctx.buffer_create(8 * k * 4, random_floats(8 * k, -0.5f, 0.5f).data(),
+                          &err);
+    const uint64_t yb = ctx.buffer_create(8 * rows * 4, nullptr, &err);
+    uint32_t ku = uint32_t(k), ru = uint32_t(rows), mu = 1;
+    const uint64_t grid = ((rows + 1) / 2) * 64;
+    const int iters = 200;
+    auto bench = [&](const char *name, uint32_t m) {
+      mu = m;
+      /* warmup */
+      if (std::string(name).find("gemm") != std::string::npos) {
+        CHECK(run(name, {wb, xb, yb}, {{&ku, 4}, {&ru, 4}, {&mu, 4}}, grid, 64));
+      } else {
+        CHECK(run(name, {wb, xb, yb}, {{&ku, 4}, {&ru, 4}}, grid, 64));
+      }
+      const auto t0 = std::chrono::steady_clock::now();
+      for (int i = 0; i < iters; ++i) {
+        if (std::string(name).find("gemm") != std::string::npos) {
+          CHECK(run(name, {wb, xb, yb}, {{&ku, 4}, {&ru, 4}, {&mu, 4}}, grid, 64));
+        } else {
+          CHECK(run(name, {wb, xb, yb}, {{&ku, 4}, {&ru, 4}}, grid, 64));
+        }
+      }
+      const double ms =
+          std::chrono::duration<double, std::milli>(
+              std::chrono::steady_clock::now() - t0).count() / iters;
+      const double gb = double(w_rep.size()) / 1e9;
+      std::printf("  %-20s M=%u  %7.3f ms  %6.1f GB/s  %5.1f GFLOPS\n",
+                  name, m, ms, gb / (ms / 1e3),
+                  double(m) * rows * k * 2 / (ms / 1e3) / 1e9);
+    };
+    std::printf("q4_k [9728,2560] (%.1f MB weights):\n", w_rep.size() / 1e6);
+    bench("amg_gemv_q4_k", 1);
+    bench("amg_gemm_q4_k_m", 1);
+    bench("amg_gemm_q4_k_m", 3);
+    bench("amg_gemm_q4_k_m", 5);
+    bench("amg_gemm_q4_k_m", 8);
+
+    /* o-proj shape: [2560, 4096] q4_k; v: [1024, 2560] q6_k; down: [2560, 9728] q6_k */
+    {
+      struct Shape { uint32_t type; const char *gname; const char *mname;
+                     uint64_t rows, k; };
+      const Shape shapes[] = {
+          {12, "amg_gemv_q4_k", "amg_gemm_q4_k_m", 2560, 4096},  /* o-proj */
+          {14, "amg_gemv_q6_k", "amg_gemm_q6_k_m", 1024, 2560},  /* v-proj */
+          {14, "amg_gemv_q6_k", "amg_gemm_q6_k_m", 2560, 9728},  /* ffn down */
+      };
+      for (const auto &sh : shapes) {
+        const uint64_t bb = sh.type == 12 ? 144 : 210;
+        const uint64_t be = 256;
+        auto raw = random_bytes(sh.rows * (sh.k / be) * bb);
+        mask_d_scalars(raw, sh.type, sh.k);
+        const uint64_t rr = amg::repacked_row_bytes(sh.type, sh.k);
+        std::vector<uint8_t> rep(rr * sh.rows);
+        for (uint64_t r = 0; r < sh.rows; ++r) {
+          amg::repack_row(sh.type, raw.data() + r * (sh.k / be) * bb,
+                          rep.data() + r * rr, sh.k);
+        }
+        const uint64_t w2 = ctx.buffer_create(rep.size(), rep.data(), &err);
+        const uint64_t x2 = ctx.buffer_create(8 * sh.k * 4, nullptr, &err);
+        const uint64_t y2 = ctx.buffer_create(8 * sh.rows * 4, nullptr, &err);
+        uint32_t k2 = uint32_t(sh.k), r2 = uint32_t(sh.rows), m2 = 1;
+        const uint64_t g2 = ((sh.rows + 1) / 2) * 64;
+        std::printf("type %u [%llu,%llu] (%.1f MB):\n", sh.type,
+                    (unsigned long long)sh.rows, (unsigned long long)sh.k,
+                    rep.size() / 1e6);
+        auto bench2 = [&](const char *name, uint32_t mm, bool is_gemm) {
+          m2 = mm;
+          const auto s0 = std::chrono::steady_clock::now();
+          for (int i = 0; i < iters; ++i) {
+            if (is_gemm) {
+              CHECK(run(name, {w2, x2, y2}, {{&k2, 4}, {&r2, 4}, {&m2, 4}}, g2, 64));
+            } else {
+              CHECK(run(name, {w2, x2, y2}, {{&k2, 4}, {&r2, 4}}, g2, 64));
+            }
+          }
+          const double ms = std::chrono::duration<double, std::milli>(
+                               std::chrono::steady_clock::now() - s0).count() / iters;
+          std::printf("  %-20s M=%u  %7.3f ms  %6.1f GB/s\n", name, mm, ms,
+                      double(rep.size()) / 1e9 / (ms / 1e3));
+        };
+        bench2(sh.gname, 1, false);
+        bench2(sh.mname, 1, true);
+        bench2(sh.mname, 5, true);
+        ctx.buffer_release(w2);
+        ctx.buffer_release(x2);
+        ctx.buffer_release(y2);
+      }
+    }
+    ctx.buffer_release(wb);
+    ctx.buffer_release(xb);
+    ctx.buffer_release(yb);
   }
 
   if (g_failures) {

@@ -218,7 +218,7 @@ amg_model *amg_init(const amg_config *cfg, amg_status *status_out) {
   static const char *kForwardKernels[] = {
       "amg_rmsnorm_multi_f32", "amg_rope_neox_f32", "amg_attn_gqa_simple_f32",
       "amg_add_f32",           "amg_swiglu_f32",    "amg_kv_write_f32",
-      "amg_attn_scores_f32",    "amg_attn_softmax_f32", "amg_attn_av_f32", "amg_gemm_q8_0_m", "amg_gemm_q4_k_m", "amg_gemm_q6_k_m", "amg_attn_scores_m", "amg_attn_softmax_m", "amg_attn_av_m", "amg_rope_m_f32", "amg_kv_write_m_f32",
+      "amg_attn_scores_f32",    "amg_attn_softmax_f32", "amg_attn_av_f32", "amg_gemm_q8_0_m", "amg_gemm_q4_k_m", "amg_gemm_q6_k_m", "amg_attn_scores_m", "amg_attn_softmax_m", "amg_attn_av_m", "amg_rope_m_f32", "amg_kv_write_m_f32", "amg_gemv_f16", "amg_gemm_f16_m",
       "amg_gemv_q8_0",         "amg_gemv_q4_k",     "amg_gemv_q6_k",
       "amg_dequant_q8_0",      "amg_dequant_q4_k",  "amg_dequant_q6_k",
   };
@@ -296,6 +296,20 @@ amg_status amg_synchronize(amg_model *m, amg_result *out) {
   std::string err;
   m->last_gpu_seconds = 0.0;
   for (uint32_t i = 0; i < m->pending_tokens.size(); ++i) {
+    if (m->pending_kind == AMG_STEP_SPEC_VERIFY) {
+      /* P4: one batched pass over all pending tokens (the verify batch);
+       * logits[m] at fwd.blogits + m*vocab. */
+      const uint32_t mc = uint32_t(m->pending_tokens.size());
+      double batch_gpu = 0.0;
+      if (!amg::forward_batch(m->graph, m->hp, *m->metal, arena, arena_id,
+                              m->fwd, m->pending_tokens.data(), mc,
+                              m->pending_pos, &err, &batch_gpu)) {
+        std::fprintf(stderr, "amg: verify: %s\n", err.c_str());
+        return AMG_ERR_METAL;
+      }
+      m->last_gpu_seconds = batch_gpu;
+      break;
+    }
     double step_gpu = 0.0;
     if (!amg::forward_once(m->graph, m->hp, *m->metal, arena, arena_id, m->fwd,
                            uint32_t(m->pending_tokens[i]), m->pending_pos + i,
@@ -307,9 +321,18 @@ amg_status amg_synchronize(amg_model *m, amg_result *out) {
   }
   m->pending = false;
   if (out) {
-    out->logits = reinterpret_cast<float *>(arena + m->fwd.act_base + m->fwd.logits);
-    out->n_logits = 1;
-    out->n_accepted = 0;
+    if (m->pending_kind == AMG_STEP_SPEC_VERIFY) {
+      /* Rows of [vocab] logits, one per submitted token: row m is the
+       * target's distribution for position start_pos + m + 1. */
+      out->logits =
+          reinterpret_cast<float *>(arena + m->fwd.act_base + m->fwd.blogits);
+      out->n_logits = uint32_t(m->pending_tokens.size());
+    } else {
+      out->logits =
+          reinterpret_cast<float *>(arena + m->fwd.act_base + m->fwd.logits);
+      out->n_logits = 1;
+    }
+    out->n_accepted = 0; /* acceptance is the driver's job (it sees drafts) */
   }
   return AMG_OK;
 }

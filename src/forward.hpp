@@ -91,11 +91,13 @@ bool forward_once(const ModelGraph &g, const ModelHyperparams &hp,
 /* P4: batched verify pass — m_count tokens at start..start+m_count-1 in
  * one dispatch batch. Logits[m] at layout.blogits + m*vocab; KV entries
  * for all m_count positions written. Queue is rebuilt per call (the CPU
- * build is noise against the GPU pass). */
+ * build is noise against the GPU pass). gpu_seconds reports the measured
+ * GPU execution window of the single command buffer. */
 bool forward_batch(const ModelGraph &g, const ModelHyperparams &hp,
                    MetalContext &ctx, uint8_t *arena, uint64_t arena_id,
                    const ForwardLayout &layout, const int32_t *tokens,
-                   uint32_t m_count, uint32_t start, std::string *err);
+                   uint32_t m_count, uint32_t start, std::string *err,
+                   double *gpu_seconds = nullptr);
 
 /* Full CPU mirror of the forward pass (same arena weights, exact reference
  * math). Used by `amg fwdcmp` to bisect GPU/CPU divergence layer by layer. */

@@ -212,6 +212,7 @@ bool forward_once(const ModelGraph &g, const ModelHyperparams &hp,
       case 8: kname = "amg_gemv_q8_0"; break;
       case 12: kname = "amg_gemv_q4_k"; break;
       case 14: kname = "amg_gemv_q6_k"; break;
+      case 1: kname = "amg_gemv_f16"; break; /* raw pass-through rows */
       default:
         return fail("unsupported gemv weight type " +
                     std::to_string(w->ggml_type) + " for " + w->name);
@@ -366,7 +367,34 @@ bool forward_once(const ModelGraph &g, const ModelHyperparams &hp,
     }
   }
 
-  return ctx.kernel_run_batch(q, err, gpu_seconds);
+  if (gpu_seconds) {
+    /* GPU execution time of the whole queue (all dispatches, one buffer). */
+    double g = 0.0;
+    const bool ok = ctx.kernel_run_batch(q, err, gpu_seconds);
+    {
+      static const bool dump = [] {
+        const char *e = getenv("AMG_DUMP_QUEUE");
+        return e && e[0] == '1';
+      }();
+      if (dump) {
+        for (size_t i = 0; i < q.size(); ++i) {
+          std::fprintf(stderr, "P %3zu %-24s grid=%-9llu grp=%-4u bufs=%llu offs=",
+                       i, q[i].name.c_str(), (unsigned long long)q[i].grid, q[i].group,
+                       (unsigned long long)q[i].buffers.size());
+          for (auto o : q[i].offsets) std::fprintf(stderr, "%llu ", (unsigned long long)o);
+          std::fprintf(stderr, " args=");
+          for (auto &a : q[i].args) {
+            for (auto b : a) std::fprintf(stderr, "%02x", b);
+            std::fprintf(stderr, " ");
+          }
+          std::fprintf(stderr, "\n");
+        }
+      }
+    }
+    (void)g;
+    return ok;
+  }
+  return ctx.kernel_run_batch(q, err);
 }
 
 int32_t greedy_argmax(const uint8_t *arena, const ForwardLayout &L,
@@ -394,7 +422,8 @@ int32_t greedy_argmax(const uint8_t *arena, const ForwardLayout &L,
 bool forward_batch(const ModelGraph &g, const ModelHyperparams &hp,
                    MetalContext &ctx, uint8_t *arena, uint64_t arena_id,
                    const ForwardLayout &L, const int32_t *tokens,
-                   uint32_t m_count, uint32_t start, std::string *err) {
+                   uint32_t m_count, uint32_t start, std::string *err,
+                   double *gpu_seconds) {
   const auto fail = [&](const std::string &m) {
     if (err) *err = m;
     return false;
@@ -457,6 +486,16 @@ bool forward_batch(const ModelGraph &g, const ModelHyperparams &hp,
   const float theta = float(hp.rope_freq_base ? hp.rope_freq_base : 1000000.0);
   const float eps = float(hp.rms_eps);
   const uint32_t kv_row = nkv * hd;
+  /* debug: limit the queue to the first N layers (env AMG_BATCH_LAYERS) */
+  static const uint32_t dbg_layers = [] {
+    const char *e = getenv("AMG_BATCH_LAYERS");
+    return e ? uint32_t(atoi(e)) : 0xFFFFFFFFu;
+  }();
+  /* debug: 1 = attention only, 2 = ffn only */
+  static const uint32_t dbg_part = [] {
+    const char *e = getenv("AMG_BATCH_PART");
+    return e ? uint32_t(atoi(e)) : 0u;
+  }();
 
   auto rmsnorm_b = [&](const TensorRef *w, uint64_t xin, uint64_t yout) {
     push("amg_rmsnorm_multi_f32", {aid, aid, aid},
@@ -468,10 +507,30 @@ bool forward_batch(const ModelGraph &g, const ModelHyperparams &hp,
     const uint32_t k = uint32_t(w->dims[0]);
     const uint32_t rows = uint32_t(w->dims[1]);
     const char *kname;
+    /* debug: run the single-stream gemv kernels instead (same buffer
+     * contract) to isolate gemm-vs-gemv cost at M=1 */
+    static const bool gemv_swap = [] {
+      const char *e = getenv("AMG_GEMM_AS_GEMV");
+      return e && e[0] == '1';
+    }();
+    if (gemv_swap && m_count == 1) {
+      switch (w->ggml_type) {
+        case 8: kname = "amg_gemv_q8_0"; break;
+        case 12: kname = "amg_gemv_q4_k"; break;
+        case 14: kname = "amg_gemv_q6_k"; break;
+        case 1: kname = "amg_gemv_f16"; break;
+        default: return fail("unsupported gemv type");
+      }
+      push(kname, {aid, aid, aid},
+           {W + w->arena_offset, A + xin, A + yout},
+           {bytes(&k, 4), bytes(&rows, 4)}, ((rows + 1) / 2) * 64, 64);
+      return true;
+    }
     switch (w->ggml_type) {
       case 8: kname = "amg_gemm_q8_0_m"; break;
       case 12: kname = "amg_gemm_q4_k_m"; break;
       case 14: kname = "amg_gemm_q6_k_m"; break;
+      case 1: kname = "amg_gemm_f16_m"; break;
       default: return fail("unsupported gemm type");
     }
     push(kname, {aid, aid, aid},
@@ -481,7 +540,7 @@ bool forward_batch(const ModelGraph &g, const ModelHyperparams &hp,
     return true;
   };
 
-  for (uint32_t l = 0; l < hp.block_count; ++l) {
+  for (uint32_t l = 0; l < hp.block_count && l < dbg_layers; ++l) {
     const TensorRef *attn_norm = g.find("blk." + std::to_string(l) + ".attn_norm.weight");
     const TensorRef *attn_q = g.find("blk." + std::to_string(l) + ".attn_q.weight");
     const TensorRef *attn_k = g.find("blk." + std::to_string(l) + ".attn_k.weight");
@@ -502,6 +561,8 @@ bool forward_batch(const ModelGraph &g, const ModelHyperparams &hp,
     if (!gemm_b(attn_q, L.bh, L.bq)) return false;
     if (!gemm_b(attn_k, L.bh, L.bk)) return false;
     if (!gemm_b(attn_v, L.bh, L.bv)) return false;
+
+    if (dbg_part == 0 || dbg_part == 1) {
 
     {
       const uint32_t nvec_q = M * nq;
@@ -565,7 +626,9 @@ bool forward_batch(const ModelGraph &g, const ModelHyperparams &hp,
            {A + L.bx, A + L.bo, A + L.bx},
            {bytes(&tot, 4)}, uint64_t(tot), 64);
     }
+    } /* dbg_part: attention */
 
+    if (dbg_part == 0 || dbg_part == 2) {
     rmsnorm_b(ffn_norm, L.bx, L.bh);
     if (!gemm_b(ffn_gate, L.bh, L.bgate)) return false;
     if (!gemm_b(ffn_up, L.bh, L.bup)) return false;
@@ -582,10 +645,21 @@ bool forward_batch(const ModelGraph &g, const ModelHyperparams &hp,
            {A + L.bx, A + L.bo, A + L.bx},
            {bytes(&tot, 4)}, uint64_t(tot), 64);
     }
+    } /* dbg_part: ffn */
 
     if (debug_dump()) {
-      /* per-layer flush so intermediates are readable */
-      if (!ctx.kernel_run_batch(q, err)) return false;
+      /* per-layer flush so intermediates are readable (also: per-layer GPU
+       * timing, printed when AMG_DEBUG_TIME=1) */
+      double lgpu = 0.0;
+      if (!ctx.kernel_run_batch(q, err, &lgpu)) return false;
+      static const bool dbg_time = [] {
+        const char *e = getenv("AMG_DEBUG_TIME");
+        return e && e[0] == '1';
+      }();
+      if (dbg_time) {
+        std::fprintf(stderr, "  layer %2u: %7.3f ms GPU (%zu dispatches)\n", l,
+                     lgpu * 1e3, q.size());
+      }
       if (l == 0) {
         for (uint32_t m = 0; m < M; ++m) {
           std::string t;
@@ -618,7 +692,30 @@ bool forward_batch(const ModelGraph &g, const ModelHyperparams &hp,
   rmsnorm_b(out_norm, L.bx, L.bnorm);
   if (!gemm_b(out_head, L.bnorm, L.blogits)) return false;
 
-  return ctx.kernel_run_batch(q, err);
+  double gpu_t = 0.0;
+  if (!ctx.kernel_run_batch(q, err, &gpu_t)) return false;
+  if (gpu_seconds) *gpu_seconds = gpu_t;
+  {
+    static const bool dump = [] {
+      const char *e = getenv("AMG_DUMP_QUEUE");
+      return e && e[0] == '1';
+    }();
+    if (dump) {
+      for (size_t i = 0; i < q.size(); ++i) {
+        std::fprintf(stderr, "B %3zu %-24s grid=%-9llu grp=%-4u bufs=%llu offs=",
+                     i, q[i].name.c_str(), (unsigned long long)q[i].grid, q[i].group,
+                     (unsigned long long)q[i].buffers.size());
+        for (auto o : q[i].offsets) std::fprintf(stderr, "%llu ", (unsigned long long)o);
+        std::fprintf(stderr, " args=");
+        for (auto &a : q[i].args) {
+          for (auto b : a) std::fprintf(stderr, "%02x", b);
+          std::fprintf(stderr, " ");
+        }
+        std::fprintf(stderr, "\n");
+      }
+    }
+  }
+  return true;
 }
 
 /* ---- CPU mirror (debug bisect) ------------------------------------------- */

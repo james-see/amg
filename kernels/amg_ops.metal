@@ -158,9 +158,11 @@ kernel void amg_gemv_q8_0(const device uint8_t *w [[buffer(0)]],
     float acc0 = 0.0f, acc1 = 0.0f;
     for (uint c = lsid; c < nchunks; c += 64) {
         {
-            const float d = h2f(d_arr + c); /* block c/2 */
+            /* d of block c/2: byte 2*(c/2) == (c & ~1) -- c covers 16 of the
+             * block's 32 elements, two chunks share one d. */
+            const float d = h2f(d_arr + (c & ~1u));
             const uint4 q = *reinterpret_cast<const device uint4 *>(qs + (size_t)c * 16);
-            const device uint4 *xw = reinterpret_cast<const device uint4 *>(x + (size_t)c * 16);
+            const device float4 *xw = reinterpret_cast<const device float4 *>(x + (size_t)c * 16);
             const int8_t *qi = reinterpret_cast<const int8_t *>(&q);
             #pragma unroll
             for (uint i = 0; i < 16; ++i) {
@@ -169,9 +171,9 @@ kernel void amg_gemv_q8_0(const device uint8_t *w [[buffer(0)]],
         }
         if (c + 32 < nchunks) {
             const uint c2 = c + 32;
-            const float d = h2f(d_arr + c2);
+            const float d = h2f(d_arr + (c2 & ~1u));
             const uint4 q = *reinterpret_cast<const device uint4 *>(qs + (size_t)c2 * 16);
-            const device uint4 *xw = reinterpret_cast<const device uint4 *>(x + (size_t)c2 * 16);
+            const device float4 *xw = reinterpret_cast<const device float4 *>(x + (size_t)c2 * 16);
             const int8_t *qi = reinterpret_cast<const int8_t *>(&q);
             #pragma unroll
             for (uint i = 0; i < 16; ++i) {
@@ -528,7 +530,7 @@ kernel void amg_gemv_q8_0_staged(const device uint8_t *w [[buffer(0)]],
         const uint c0 = tile / 16;                    /* 16 elems per chunk */
         const uint c1 = (tile + tlen + 15) / 16;
         for (uint c = c0 + lsid; c < c1; c += 32) {
-            const float d = h2f(d_arr + c);
+            const float d = h2f(d_arr + (c & ~1u)); /* d of block c/2 */
             const uint4 q = *reinterpret_cast<const device uint4 *>(qs + (size_t)c * 16);
             const int8_t *qi = reinterpret_cast<const int8_t *>(&q);
             const uint xb = c * 16 - tile;
@@ -659,15 +661,23 @@ kernel void amg_gemv_q6_k_staged(const device uint8_t *w [[buffer(0)]],
 
 #define kGemmMaxM 8
 
+inline void q8k4(uint u, float d, thread float4 &w) {
+    /* 4 int8 qs values, sign-extended, scaled by the block d. */
+    w = d * float4(float(int((u & 0xFF) << 24) >> 24),
+                   float(int((((u >> 8) & 0xFF)) << 24) >> 24),
+                   float(int((((u >> 16) & 0xFF)) << 24) >> 24),
+                   float(int((((u >> 24) & 0xFF)) << 24) >> 24));
+}
+
 kernel void amg_gemm_q8_0_m(const device uint8_t *w [[buffer(0)]],
-                            const device float *x [[buffer(1)]],
-                            device float *y [[buffer(2)]],
-                            constant uint32_t &k [[buffer(3)]],
-                            constant uint32_t &n_rows [[buffer(4)]],
-                            constant uint32_t &m_count [[buffer(5)]],
-                            uint gid [[thread_position_in_grid]],
-                            uint lane [[thread_position_in_threadgroup]],
-                            uint lsid [[thread_index_in_simdgroup]]) {
+                           const device float *x [[buffer(1)]],
+                           device float *y [[buffer(2)]],
+                           constant uint32_t &k [[buffer(3)]],
+                           constant uint32_t &n_rows [[buffer(4)]],
+                           constant uint32_t &m_count [[buffer(5)]],
+                           uint gid [[thread_position_in_grid]],
+                           uint lane [[thread_position_in_threadgroup]],
+                           uint lsid [[thread_index_in_simdgroup]]) {
     const uint row = (gid / 64) * 2 + ((gid % 64) / 32);
     if (row >= n_rows) return;
     const uint nblk = k / 32;
@@ -678,15 +688,17 @@ kernel void amg_gemm_q8_0_m(const device uint8_t *w [[buffer(0)]],
     const uint nchunks = nblk * 2;
     float acc[kGemmMaxM] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
     for (uint c = lsid; c < nchunks; c += 32) {
-        const float d = h2f(d_arr + c);
+        const float d = h2f(d_arr + (c & ~1u)); /* d of block c/2 */
         const uint4 q = *reinterpret_cast<const device uint4 *>(qs + (size_t)c * 16);
-        const int8_t *qi = reinterpret_cast<const int8_t *>(&q);
-        for (uint m = 0; m < m_count; ++m) {
-            const device uint4 *xw =
-                reinterpret_cast<const device uint4 *>(x + (size_t)m * k + (size_t)c * 16);
-            #pragma unroll
-            for (uint i = 0; i < 16; ++i) {
-                acc[m] += float(qi[i]) * d * xw[i / 4][i % 4];
+        const uint qv[4] = {q.x, q.y, q.z, q.w};
+        #pragma unroll
+        for (uint j = 0; j < 4; ++j) { /* qs bytes 4j..4j+3 */
+            float4 wv;
+            q8k4(qv[j], d, wv);
+            for (uint m = 0; m < m_count; ++m) {
+                const device float4 *xw = reinterpret_cast<const device float4 *>(
+                    x + (size_t)m * k + (size_t)c * 16 + j * 4);
+                acc[m] += dot(wv, xw[0]);
             }
         }
     }
@@ -696,15 +708,24 @@ kernel void amg_gemm_q8_0_m(const device uint8_t *w [[buffer(0)]],
     }
 }
 
+inline void nib4(uint qv, float d1, float mm1, float d2, float mm2,
+                 thread float4 &wlo, thread float4 &whi) {
+    /* byte i of qv: lo nibble = element i, hi nibble = element i+32 */
+    wlo = d1 * float4(float(qv & 0xF), float((qv >> 8) & 0xF),
+                      float((qv >> 16) & 0xF), float((qv >> 24) & 0xF)) - mm1;
+    whi = d2 * float4(float((qv >> 4) & 0xF), float((qv >> 12) & 0xF),
+                      float((qv >> 20) & 0xF), float((qv >> 28) & 0xF)) - mm2;
+}
+
 kernel void amg_gemm_q4_k_m(const device uint8_t *w [[buffer(0)]],
-                            const device float *x [[buffer(1)]],
-                            device float *y [[buffer(2)]],
-                            constant uint32_t &k [[buffer(3)]],
-                            constant uint32_t &n_rows [[buffer(4)]],
-                            constant uint32_t &m_count [[buffer(5)]],
-                            uint gid [[thread_position_in_grid]],
-                            uint lane [[thread_position_in_threadgroup]],
-                            uint lsid [[thread_index_in_simdgroup]]) {
+                           const device float *x [[buffer(1)]],
+                           device float *y [[buffer(2)]],
+                           constant uint32_t &k [[buffer(3)]],
+                           constant uint32_t &n_rows [[buffer(4)]],
+                           constant uint32_t &m_count [[buffer(5)]],
+                           uint gid [[thread_position_in_grid]],
+                           uint lane [[thread_position_in_threadgroup]],
+                           uint lsid [[thread_index_in_simdgroup]]) {
     const uint row = (gid / 64) * 2 + ((gid % 64) / 32);
     if (row >= n_rows) return;
     const uint nblk = k / 256;
@@ -726,16 +747,23 @@ kernel void amg_gemm_q4_k_m(const device uint8_t *w [[buffer(0)]],
         get_scale_min_k4(2 * g + 1, h + 4, s1, m1);
         const float d1 = d * s0, mm1 = mn * m0;
         const float d2 = d * s1, mm2 = mn * m1;
-        const device uint8_t *q4 = nib + (size_t)b * 128 + (size_t)w8 * 16;
+        /* 16 qs bytes -> float4 dequant once; M dots on the vector pipes
+         * (the verify pass is compute-bound for M>1, so the FMA shape
+         * matters more than the load count). */
+        const device uint4 *q4v = reinterpret_cast<const device uint4 *>(
+            nib + (size_t)b * 128 + (size_t)w8 * 16);
         const uint xb = 256 * b + 64 * g + 16 * hlf;
-        for (uint m = 0; m < m_count; ++m) {
-            const device float *xlo = x + (size_t)m * k + xb;
-            const device float *xhi = xlo + 32;
-            for (uint i = 0; i < 16; ++i) {
-                const float lo = float(q4[i] & 0xF);
-                const float hi = float(q4[i] >> 4);
-                acc[m] += (d1 * lo - mm1) * xlo[i];
-                acc[m] += (d2 * hi - mm2) * xhi[i];
+        const uint4 qw = q4v[0]; /* the whole 16-byte chunk */
+        const uint qv[4] = {qw.x, qw.y, qw.z, qw.w};
+        #pragma unroll
+        for (uint j = 0; j < 4; ++j) { /* qv[j] = chunk bytes 4j..4j+3 */
+            float4 wlo, whi;
+            nib4(qv[j], d1, mm1, d2, mm2, wlo, whi);
+            for (uint m = 0; m < m_count; ++m) {
+                const device float4 *xl = reinterpret_cast<const device float4 *>(
+                    x + (size_t)m * k + xb + j * 4);
+                const device float4 *xh = xl + 8; /* element +32 */
+                acc[m] += dot(wlo, *xl) + dot(whi, *xh);
             }
         }
     }
@@ -745,15 +773,41 @@ kernel void amg_gemm_q4_k_m(const device uint8_t *w [[buffer(0)]],
     }
 }
 
+inline void q6k4(uint ul, uint uh, uint uq,
+                 float s1, float s2, float s3, float s4,
+                 thread float4 &w1, thread float4 &w2,
+                 thread float4 &w3, thread float4 &w4) {
+    /* bytes 0..3 of the ql_lo/ql_hi/qh triple: byte i gives
+     * q1 = lo(ql_lo) | 2b(qh)      -> element +0
+     * q2 = lo(ql_hi) | 2b(qh>>2)   -> element +32
+     * q3 = hi(ql_lo) | 2b(qh>>4)   -> element +64
+     * q4 = hi(ql_hi) | 2b(qh>>6)   -> element +96  (all - 32, x scale) */
+    float v1[4], v2[4], v3[4], v4[4];
+    #pragma unroll
+    for (uint i = 0; i < 4; ++i) {
+        const uint l = (ul >> (8 * i)) & 0xFF;
+        const uint h = (uh >> (8 * i)) & 0xFF;
+        const uint q = (uq >> (8 * i)) & 0xFF;
+        v1[i] = float((l & 0xF) | (((q) & 0x3) << 4)) - 32.0f;
+        v2[i] = float((h & 0xF) | (((q >> 2) & 0x3) << 4)) - 32.0f;
+        v3[i] = float((l >> 4) | (((q >> 4) & 0x3) << 4)) - 32.0f;
+        v4[i] = float((h >> 4) | (((q >> 6) & 0x3) << 4)) - 32.0f;
+    }
+    w1 = s1 * float4(v1[0], v1[1], v1[2], v1[3]);
+    w2 = s2 * float4(v2[0], v2[1], v2[2], v2[3]);
+    w3 = s3 * float4(v3[0], v3[1], v3[2], v3[3]);
+    w4 = s4 * float4(v4[0], v4[1], v4[2], v4[3]);
+}
+
 kernel void amg_gemm_q6_k_m(const device uint8_t *w [[buffer(0)]],
-                            const device float *x [[buffer(1)]],
-                            device float *y [[buffer(2)]],
-                            constant uint32_t &k [[buffer(3)]],
-                            constant uint32_t &n_rows [[buffer(4)]],
-                            constant uint32_t &m_count [[buffer(5)]],
-                            uint gid [[thread_position_in_grid]],
-                            uint lane [[thread_position_in_threadgroup]],
-                            uint lsid [[thread_index_in_simdgroup]]) {
+                           const device float *x [[buffer(1)]],
+                           device float *y [[buffer(2)]],
+                           constant uint32_t &k [[buffer(3)]],
+                           constant uint32_t &n_rows [[buffer(4)]],
+                           constant uint32_t &m_count [[buffer(5)]],
+                           uint gid [[thread_position_in_grid]],
+                           uint lane [[thread_position_in_threadgroup]],
+                           uint lsid [[thread_index_in_simdgroup]]) {
     const uint row = (gid / 64) * 2 + ((gid % 64) / 32);
     if (row >= n_rows) return;
     const uint nblk = k / 256;
@@ -776,25 +830,123 @@ kernel void amg_gemm_q6_k_m(const device uint8_t *w [[buffer(0)]],
         const float s2 = d * float(sc[n_off + isi + 2]);
         const float s3 = d * float(sc[n_off + isi + 4]);
         const float s4 = d * float(sc[n_off + isi + 6]);
-        const device uint8_t *g48 = data + (size_t)b * 192 + (size_t)grp * 48;
-        const device uint8_t *ql_lo = g48;
-        const device uint8_t *ql_hi = g48 + 16;
-        const device uint8_t *qh = g48 + 32;
+        const device uint4 *g48 = reinterpret_cast<const device uint4 *>(
+            data + (size_t)b * 192 + (size_t)grp * 48);
+        const device uint4 *ql_lo4 = g48;         /* [ql_lo 16B] */
+        const device uint4 *ql_hi4 = g48 + 1;     /* [ql_hi 16B] */
+        const device uint4 *qh4 = g48 + 2;         /* [qh   16B] */
         const uint e0 = 256 * b + n + l0;
+        #pragma unroll
+        for (uint j = 0; j < 4; ++j) { /* chunk bytes 4j..4j+3 */
+            float4 w1, w2, w3, w4;
+            q6k4((*ql_lo4)[j], (*ql_hi4)[j], (*qh4)[j], s1, s2, s3, s4,
+                 w1, w2, w3, w4);
+            for (uint m = 0; m < m_count; ++m) {
+                const device float4 *xe = reinterpret_cast<const device float4 *>(
+                    x + (size_t)m * k + e0 + j * 4);
+                acc[m] += dot(w1, xe[0]) + dot(w2, xe[8])
+                        + dot(w3, xe[16]) + dot(w4, xe[24]);
+            }
+        }
+    }
+    for (uint m = 0; m < m_count; ++m) {
+        const float total = simd_sum(acc[m]);
+        if (lsid == 0) y[(size_t)m * n_rows + row] = total;
+    }
+}
+
+/* ---- F16 gemv/gemm: raw rows (repacked_row_bytes==0 -> memcpy layout).
+ * Small-tensor fallback in Q4_K_M drafts (e.g. qwen3-0.6b attn_v). */
+
+kernel void amg_gemv_f16(const device uint8_t *w [[buffer(0)]],
+                         const device float *x [[buffer(1)]],
+                         device float *y [[buffer(2)]],
+                         constant uint32_t &k [[buffer(3)]],
+                         constant uint32_t &n_rows [[buffer(4)]],
+                         uint gid [[thread_position_in_grid]],
+                         uint lane [[thread_position_in_threadgroup]],
+                         uint lsid [[thread_index_in_simdgroup]]) {
+    const uint row = (gid / 64) * 2 + ((gid % 64) / 32);
+    if (row >= n_rows) return;
+    const device uint4 *wq =
+        reinterpret_cast<const device uint4 *>(w + (size_t)row * k * 2);
+    const uint nwords = k / 8; /* one uint4 = 8 halfs */
+    /* Dual accumulators (see q8_0 kernel): lanes cover chunks c and c+32. */
+    float acc0 = 0.0f, acc1 = 0.0f;
+    for (uint c = lsid; c < nwords; c += 64) {
+        {
+            const uint4 q = wq[c];
+            const device float4 *xw =
+                reinterpret_cast<const device float4 *>(x + (size_t)c * 8);
+            const half2 h01 = as_type<half2>(q.x);
+            const half2 h23 = as_type<half2>(q.y);
+            const half2 h45 = as_type<half2>(q.z);
+            const half2 h67 = as_type<half2>(q.w);
+            const float4 wv0(float(h01.x), float(h01.y), float(h23.x), float(h23.y));
+            const float4 wv1(float(h45.x), float(h45.y), float(h67.x), float(h67.y));
+            acc0 += dot(wv0, xw[0]) + dot(wv1, xw[1]);
+        }
+        if (c + 32 < nwords) {
+            const uint4 q = wq[c + 32];
+            const device float4 *xw =
+                reinterpret_cast<const device float4 *>(x + (size_t)(c + 32) * 8);
+            const half2 h01 = as_type<half2>(q.x);
+            const half2 h23 = as_type<half2>(q.y);
+            const half2 h45 = as_type<half2>(q.z);
+            const half2 h67 = as_type<half2>(q.w);
+            const float4 wv0(float(h01.x), float(h01.y), float(h23.x), float(h23.y));
+            const float4 wv1(float(h45.x), float(h45.y), float(h67.x), float(h67.y));
+            acc1 += dot(wv0, xw[0]) + dot(wv1, xw[1]);
+        }
+    }
+    /* tail: k not a multiple of 8 (never in practice) */
+    if (nwords * 8 < k) {
+        const device half *rh =
+            reinterpret_cast<const device half *>(w + (size_t)row * k * 2);
+        for (uint i = nwords * 8 + lsid; i < k; i += 32) {
+            acc0 += float(rh[i]) * x[i];
+        }
+    }
+    const float total = simd_sum(acc0 + acc1);
+    if (lsid == 0) y[row] = total;
+}
+
+kernel void amg_gemm_f16_m(const device uint8_t *w [[buffer(0)]],
+                           const device float *x [[buffer(1)]],
+                           device float *y [[buffer(2)]],
+                           constant uint32_t &k [[buffer(3)]],
+                           constant uint32_t &n_rows [[buffer(4)]],
+                           constant uint32_t &m_count [[buffer(5)]],
+                           uint gid [[thread_position_in_grid]],
+                           uint lane [[thread_position_in_threadgroup]],
+                           uint lsid [[thread_index_in_simdgroup]]) {
+    const uint row = (gid / 64) * 2 + ((gid % 64) / 32);
+    if (row >= n_rows) return;
+    const device uint4 *wq =
+        reinterpret_cast<const device uint4 *>(w + (size_t)row * k * 2);
+    const uint nwords = k / 8;
+    float acc[kGemmMaxM] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    for (uint c = lsid; c < nwords; c += 32) {
+        const uint4 q = wq[c];
+        const half2 h01 = as_type<half2>(q.x);
+        const half2 h23 = as_type<half2>(q.y);
+        const half2 h45 = as_type<half2>(q.z);
+        const half2 h67 = as_type<half2>(q.w);
+        const float4 wv0(float(h01.x), float(h01.y), float(h23.x), float(h23.y));
+        const float4 wv1(float(h45.x), float(h45.y), float(h67.x), float(h67.y));
         for (uint m = 0; m < m_count; ++m) {
-            const device float *xe1 = x + (size_t)m * k + e0;
-            const device float *xe2 = xe1 + 32;
-            const device float *xe3 = xe1 + 64;
-            const device float *xe4 = xe1 + 96;
-            for (uint i = 0; i < 16; ++i) {
-                const int q1 = int(ql_lo[i] & 0xF) | (((qh[i] >> 0) & 3) << 4);
-                const int q2 = int(ql_hi[i] & 0xF) | (((qh[i] >> 2) & 3) << 4);
-                const int q3 = int(ql_lo[i] >> 4) | (((qh[i] >> 4) & 3) << 4);
-                const int q4v = int(ql_hi[i] >> 4) | (((qh[i] >> 6) & 3) << 4);
-                acc[m] += s1 * float(q1 - 32) * xe1[i];
-                acc[m] += s2 * float(q2 - 32) * xe2[i];
-                acc[m] += s3 * float(q3 - 32) * xe3[i];
-                acc[m] += s4 * float(q4v - 32) * xe4[i];
+            const device float4 *xw =
+                reinterpret_cast<const device float4 *>(x + (size_t)m * k + (size_t)c * 8);
+            acc[m] += dot(wv0, xw[0]) + dot(wv1, xw[1]);
+        }
+    }
+    if (nwords * 8 < k) {
+        const device half *rh =
+            reinterpret_cast<const device half *>(w + (size_t)row * k * 2);
+        for (uint i = nwords * 8 + lsid; i < k; i += 32) {
+            const float wv = float(rh[i]);
+            for (uint m = 0; m < m_count; ++m) {
+                acc[m] += wv * x[(size_t)m * k + i];
             }
         }
     }
