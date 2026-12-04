@@ -153,7 +153,7 @@ int main() {
     const uint64_t yb = ctx.buffer_create(rows * 4, nullptr, &err);
     uint32_t ku = uint32_t(k), ru = uint32_t(rows);
     CHECK(run(kname, {wb, xb, yb},
-              {{&ku, 4}, {&ru, 4}}, uint64_t(rows) * 32, 32));
+              {{&ku, 4}, {&ru, 4}}, ((rows + 1) / 2) * 64, 64));
     std::memcpy(got.data(), ctx.buffer_contents(yb), rows * 4);
     close_enough(got.data(), ref.data(), rows, 1e-4, kname);
     ctx.buffer_release(wb);

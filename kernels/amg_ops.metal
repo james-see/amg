@@ -140,8 +140,11 @@ kernel void amg_gemv_q8_0(const device uint8_t *w [[buffer(0)]],
                           constant uint32_t &k [[buffer(3)]],
                           constant uint32_t &n_rows [[buffer(4)]],
                           uint gid [[thread_position_in_grid]],
+                          uint lane [[thread_position_in_threadgroup]],
                           uint lsid [[thread_index_in_simdgroup]]) {
-    const uint row = gid / 32;
+    /* 64-thread group = 2 rows (2 simdgroups); Apple guidance is >=64
+     * threads per group for better scheduling. */
+    const uint row = (gid / 64) * 2 + ((gid % 64) / 32);
     if (row >= n_rows) return;
     const uint nblk = k / 32;
     /* row layout: [d: nblk*2 pad16][qs: nblk*32] */
@@ -150,21 +153,33 @@ kernel void amg_gemv_q8_0(const device uint8_t *w [[buffer(0)]],
     const device uint8_t *d_arr = rb;
     const device uint8_t *qs = rb + d_pad;
     const uint nchunks = nblk * 2; /* 16B per chunk = 16 elements */
-    float acc = 0.0f;
-    for (uint c = lsid; c < nchunks; c += 32) {
-        const float d = h2f(d_arr + c); /* block c/2 */
-        const uint4 q = *reinterpret_cast<const device uint4 *>(qs + (size_t)c * 16);
-        const device uint4 *xw = reinterpret_cast<const device uint4 *>(x + (size_t)c * 16);
-        const int8_t *qi = reinterpret_cast<const int8_t *>(&q);
-        const float4 x0 = *reinterpret_cast<const device float4 *>(xw);
-        const float4 x1 = *reinterpret_cast<const device float4 *>(xw + 1);
-        const float4 x2 = *reinterpret_cast<const device float4 *>(xw + 2);
-        const float4 x3 = *reinterpret_cast<const device float4 *>(xw + 3);
-        const float xs[16] = {x0[0], x0[1], x0[2], x0[3], x1[0], x1[1], x1[2], x1[3],
-                              x2[0], x2[1], x2[2], x2[3], x3[0], x3[1], x3[2], x3[3]};
-        for (uint i = 0; i < 16; ++i) acc += float(qi[i]) * d * xs[i];
+    /* Dual accumulators: chunk pairs (c, c+32) per iteration double the
+     * loads in flight and break the serial FMA chain. */
+    float acc0 = 0.0f, acc1 = 0.0f;
+    for (uint c = lsid; c < nchunks; c += 64) {
+        {
+            const float d = h2f(d_arr + c); /* block c/2 */
+            const uint4 q = *reinterpret_cast<const device uint4 *>(qs + (size_t)c * 16);
+            const device uint4 *xw = reinterpret_cast<const device uint4 *>(x + (size_t)c * 16);
+            const int8_t *qi = reinterpret_cast<const int8_t *>(&q);
+            #pragma unroll
+            for (uint i = 0; i < 16; ++i) {
+                acc0 += float(qi[i]) * d * xw[i / 4][i % 4];
+            }
+        }
+        if (c + 32 < nchunks) {
+            const uint c2 = c + 32;
+            const float d = h2f(d_arr + c2);
+            const uint4 q = *reinterpret_cast<const device uint4 *>(qs + (size_t)c2 * 16);
+            const device uint4 *xw = reinterpret_cast<const device uint4 *>(x + (size_t)c2 * 16);
+            const int8_t *qi = reinterpret_cast<const int8_t *>(&q);
+            #pragma unroll
+            for (uint i = 0; i < 16; ++i) {
+                acc1 += float(qi[i]) * d * xw[i / 4][i % 4];
+            }
+        }
     }
-    const float total = simd_sum(acc);
+    const float total = simd_sum(acc0 + acc1);
     if (lsid == 0) y[row] = total;
 }
 
@@ -174,8 +189,9 @@ kernel void amg_gemv_q4_k(const device uint8_t *w [[buffer(0)]],
                           constant uint32_t &k [[buffer(3)]],
                           constant uint32_t &n_rows [[buffer(4)]],
                           uint gid [[thread_position_in_grid]],
+                          uint lane [[thread_position_in_threadgroup]],
                           uint lsid [[thread_index_in_simdgroup]]) {
-    const uint row = gid / 32;
+    const uint row = (gid / 64) * 2 + ((gid % 64) / 32);
     if (row >= n_rows) return;
     const uint nblk = k / 256;
     /* row layout: [hdr: nblk*16][nib: nblk*128]; 8 chunks per block */
@@ -183,31 +199,57 @@ kernel void amg_gemv_q4_k(const device uint8_t *w [[buffer(0)]],
     const device uint8_t *hdr = rb;
     const device uint8_t *nib = rb + (size_t)nblk * 16;
     const uint nchunks = nblk * 8;
-    float acc = 0.0f;
+    /* Dual accumulators (see q8_0 kernel). */
+    float acc0 = 0.0f, acc1 = 0.0f;
     uint8_t s0, m0, s1, m1;
-    for (uint c = lsid; c < nchunks; c += 32) {
-        const uint b = c >> 3;        /* block */
-        const uint w8 = c & 7;        /* chunk within block */
-        const uint g = w8 >> 1;       /* 64-elem group */
-        const uint hlf = w8 & 1;      /* lo/hi 16 bytes of the group's 32 */
-        const device uint8_t *h = hdr + (size_t)b * 16;
-        const float d = h2f(h);
-        const float mn = h2f(h + 2);
-        get_scale_min_k4(2 * g + 0, h + 4, s0, m0); /* lo subblock */
-        get_scale_min_k4(2 * g + 1, h + 4, s1, m1); /* hi subblock */
-        const float d1 = d * s0, mm1 = mn * m0;
-        const float d2 = d * s1, mm2 = mn * m1;
-        const device uint8_t *q4 = nib + (size_t)b * 128 + (size_t)w8 * 16;
-        const device float *xlo = x + (size_t)(256 * b + 64 * g + 16 * hlf);
-        const device float *xhi = xlo + 32;
-        for (uint i = 0; i < 16; ++i) {
-            const float lo = float(q4[i] & 0xF);
-            const float hi = float(q4[i] >> 4);
-            acc += (d1 * lo - mm1) * xlo[i];
-            acc += (d2 * hi - mm2) * xhi[i];
+    for (uint c = lsid; c < nchunks; c += 64) {
+        {
+            const uint b = c >> 3;        /* block */
+            const uint w8 = c & 7;        /* chunk within block */
+            const uint g = w8 >> 1;       /* 64-elem group */
+            const uint hlf = w8 & 1;      /* lo/hi 16 bytes of the group's 32 */
+            const device uint8_t *h = hdr + (size_t)b * 16;
+            const float d = h2f(h);
+            const float mn = h2f(h + 2);
+            get_scale_min_k4(2 * g + 0, h + 4, s0, m0); /* lo subblock */
+            get_scale_min_k4(2 * g + 1, h + 4, s1, m1); /* hi subblock */
+            const float d1 = d * s0, mm1 = mn * m0;
+            const float d2 = d * s1, mm2 = mn * m1;
+            const device uint8_t *q4 = nib + (size_t)b * 128 + (size_t)w8 * 16;
+            const device float *xlo = x + (size_t)(256 * b + 64 * g + 16 * hlf);
+            const device float *xhi = xlo + 32;
+            for (uint i = 0; i < 16; ++i) {
+                const float lo = float(q4[i] & 0xF);
+                const float hi = float(q4[i] >> 4);
+                acc0 += (d1 * lo - mm1) * xlo[i];
+                acc0 += (d2 * hi - mm2) * xhi[i];
+            }
+        }
+        if (c + 32 < nchunks) {
+            const uint c2 = c + 32;
+            const uint b = c2 >> 3;
+            const uint w8 = c2 & 7;
+            const uint g = w8 >> 1;
+            const uint hlf = w8 & 1;
+            const device uint8_t *h = hdr + (size_t)b * 16;
+            const float d = h2f(h);
+            const float mn = h2f(h + 2);
+            get_scale_min_k4(2 * g + 0, h + 4, s0, m0);
+            get_scale_min_k4(2 * g + 1, h + 4, s1, m1);
+            const float d1 = d * s0, mm1 = mn * m0;
+            const float d2 = d * s1, mm2 = mn * m1;
+            const device uint8_t *q4 = nib + (size_t)b * 128 + (size_t)w8 * 16;
+            const device float *xlo = x + (size_t)(256 * b + 64 * g + 16 * hlf);
+            const device float *xhi = xlo + 32;
+            for (uint i = 0; i < 16; ++i) {
+                const float lo = float(q4[i] & 0xF);
+                const float hi = float(q4[i] >> 4);
+                acc1 += (d1 * lo - mm1) * xlo[i];
+                acc1 += (d2 * hi - mm2) * xhi[i];
+            }
         }
     }
-    const float total = simd_sum(acc);
+    const float total = simd_sum(acc0 + acc1);
     if (lsid == 0) y[row] = total;
 }
 
@@ -217,8 +259,9 @@ kernel void amg_gemv_q6_k(const device uint8_t *w [[buffer(0)]],
                           constant uint32_t &k [[buffer(3)]],
                           constant uint32_t &n_rows [[buffer(4)]],
                           uint gid [[thread_position_in_grid]],
+                          uint lane [[thread_position_in_threadgroup]],
                           uint lsid [[thread_index_in_simdgroup]]) {
-    const uint row = gid / 32;
+    const uint row = (gid / 64) * 2 + ((gid % 64) / 32);
     if (row >= n_rows) return;
     const uint nblk = k / 256;
     /* row layout: [hdr: nblk*32 (sc16@d0, d@16)][data: nblk*192] */
@@ -226,43 +269,81 @@ kernel void amg_gemv_q6_k(const device uint8_t *w [[buffer(0)]],
     const device uint8_t *hdr = rb;
     const device uint8_t *data = rb + (size_t)nblk * 32;
     const uint nchunks = nblk * 4;
-    float acc = 0.0f;
-    for (uint c = lsid; c < nchunks; c += 32) {
-        const uint b = c >> 2;
-        const uint grp = c & 3;
-        const uint n = (grp >> 1) * 128;
-        const uint n_off = (grp >> 1) * 8;
-        const uint l0 = (grp & 1) * 16;
-        const uint isi = grp & 1; /* l0/16 */
-        const device uint8_t *h = hdr + (size_t)b * 32;
-        const float d = h2f(h + 16);
-        const device int8_t *sc = reinterpret_cast<const device int8_t *>(h);
-        const float s1 = d * float(sc[n_off + isi + 0]);
-        const float s2 = d * float(sc[n_off + isi + 2]);
-        const float s3 = d * float(sc[n_off + isi + 4]);
-        const float s4 = d * float(sc[n_off + isi + 6]);
-        const device uint8_t *g48 = data + (size_t)b * 192 + (size_t)grp * 48;
-        /* [ql(l0..+16)][ql(l0+32..+16)][qh(l0..+16)] */
-        const device uint8_t *ql_lo = g48;
-        const device uint8_t *ql_hi = g48 + 16;
-        const device uint8_t *qh = g48 + 32;
-        const uint e0 = 256 * b + n + l0;
-        const device float *xe1 = x + (size_t)e0;
-        const device float *xe2 = x + (size_t)(e0 + 32);
-        const device float *xe3 = x + (size_t)(e0 + 64);
-        const device float *xe4 = x + (size_t)(e0 + 96);
-        for (uint i = 0; i < 16; ++i) {
-            const int q1 = int(ql_lo[i] & 0xF) | (((qh[i] >> 0) & 3) << 4);
-            const int q2 = int(ql_hi[i] & 0xF) | (((qh[i] >> 2) & 3) << 4);
-            const int q3 = int(ql_lo[i] >> 4) | (((qh[i] >> 4) & 3) << 4);
-            const int q4v = int(ql_hi[i] >> 4) | (((qh[i] >> 6) & 3) << 4);
-            acc += s1 * float(q1 - 32) * xe1[i];
-            acc += s2 * float(q2 - 32) * xe2[i];
-            acc += s3 * float(q3 - 32) * xe3[i];
-            acc += s4 * float(q4v - 32) * xe4[i];
+    /* Dual accumulators (see q8_0 kernel). */
+    float acc0 = 0.0f, acc1 = 0.0f;
+    for (uint c = lsid; c < nchunks; c += 64) {
+        {
+            const uint b = c >> 2;
+            const uint grp = c & 3;
+            const uint n = (grp >> 1) * 128;
+            const uint n_off = (grp >> 1) * 8;
+            const uint l0 = (grp & 1) * 16;
+            const uint isi = grp & 1; /* l0/16 */
+            const device uint8_t *h = hdr + (size_t)b * 32;
+            const float d = h2f(h + 16);
+            const device int8_t *sc = reinterpret_cast<const device int8_t *>(h);
+            const float s1 = d * float(sc[n_off + isi + 0]);
+            const float s2 = d * float(sc[n_off + isi + 2]);
+            const float s3 = d * float(sc[n_off + isi + 4]);
+            const float s4 = d * float(sc[n_off + isi + 6]);
+            const device uint8_t *g48 = data + (size_t)b * 192 + (size_t)grp * 48;
+            /* [ql(l0..+16)][ql(l0+32..+16)][qh(l0..+16)] */
+            const device uint8_t *ql_lo = g48;
+            const device uint8_t *ql_hi = g48 + 16;
+            const device uint8_t *qh = g48 + 32;
+            const uint e0 = 256 * b + n + l0;
+            const device float *xe1 = x + (size_t)e0;
+            const device float *xe2 = x + (size_t)(e0 + 32);
+            const device float *xe3 = x + (size_t)(e0 + 64);
+            const device float *xe4 = x + (size_t)(e0 + 96);
+            for (uint i = 0; i < 16; ++i) {
+                const int q1 = int(ql_lo[i] & 0xF) | (((qh[i] >> 0) & 3) << 4);
+                const int q2 = int(ql_hi[i] & 0xF) | (((qh[i] >> 2) & 3) << 4);
+                const int q3 = int(ql_lo[i] >> 4) | (((qh[i] >> 4) & 3) << 4);
+                const int q4v = int(ql_hi[i] >> 4) | (((qh[i] >> 6) & 3) << 4);
+                acc0 += s1 * float(q1 - 32) * xe1[i];
+                acc0 += s2 * float(q2 - 32) * xe2[i];
+                acc0 += s3 * float(q3 - 32) * xe3[i];
+                acc0 += s4 * float(q4v - 32) * xe4[i];
+            }
+        }
+        if (c + 32 < nchunks) {
+            const uint c2 = c + 32;
+            const uint b = c2 >> 2;
+            const uint grp = c2 & 3;
+            const uint n = (grp >> 1) * 128;
+            const uint n_off = (grp >> 1) * 8;
+            const uint l0 = (grp & 1) * 16;
+            const uint isi = grp & 1;
+            const device uint8_t *h = hdr + (size_t)b * 32;
+            const float d = h2f(h + 16);
+            const device int8_t *sc = reinterpret_cast<const device int8_t *>(h);
+            const float s1 = d * float(sc[n_off + isi + 0]);
+            const float s2 = d * float(sc[n_off + isi + 2]);
+            const float s3 = d * float(sc[n_off + isi + 4]);
+            const float s4 = d * float(sc[n_off + isi + 6]);
+            const device uint8_t *g48 = data + (size_t)b * 192 + (size_t)grp * 48;
+            const device uint8_t *ql_lo = g48;
+            const device uint8_t *ql_hi = g48 + 16;
+            const device uint8_t *qh = g48 + 32;
+            const uint e0 = 256 * b + n + l0;
+            const device float *xe1 = x + (size_t)e0;
+            const device float *xe2 = x + (size_t)(e0 + 32);
+            const device float *xe3 = x + (size_t)(e0 + 64);
+            const device float *xe4 = x + (size_t)(e0 + 96);
+            for (uint i = 0; i < 16; ++i) {
+                const int q1 = int(ql_lo[i] & 0xF) | (((qh[i] >> 0) & 3) << 4);
+                const int q2 = int(ql_hi[i] & 0xF) | (((qh[i] >> 2) & 3) << 4);
+                const int q3 = int(ql_lo[i] >> 4) | (((qh[i] >> 4) & 3) << 4);
+                const int q4v = int(ql_hi[i] >> 4) | (((qh[i] >> 6) & 3) << 4);
+                acc1 += s1 * float(q1 - 32) * xe1[i];
+                acc1 += s2 * float(q2 - 32) * xe2[i];
+                acc1 += s3 * float(q3 - 32) * xe3[i];
+                acc1 += s4 * float(q4v - 32) * xe4[i];
+            }
         }
     }
-    const float total = simd_sum(acc);
+    const float total = simd_sum(acc0 + acc1);
     if (lsid == 0) y[row] = total;
 }
 
@@ -407,6 +488,167 @@ kernel void amg_attn_av_f32(const device float *w [[buffer(0)]],
         acc += wq[j] * vj[(size_t)j * row];
     }
     out[(size_t)h * hd + i] = acc / denom[h];
+}
+
+/* ---- P2 staged GEMVs: threadgroup-cached x tiles ------------------------
+ * The wide-load kernels re-read the full x vector per 32-lane row-group
+ * (~14 GB/token of L2 traffic -- more than the weight DRAM stream). Here
+ * a 128-thread group stages x into threadgroup memory in 2048-float tiles
+ * and 4 row-slots consume the staged copy: x traffic drops 4x. All
+ * barriers are uniform (tile loop depends only on k); dead slots in the
+ * last group participate in loads/barriers and clamp their row pointer. */
+
+#define kGvThreads 128u   /* threads per group */
+#define kGvRows 4u        /* rows per group */
+#define kGvTile 2048u     /* x floats per tile (8 KB) */
+
+kernel void amg_gemv_q8_0_staged(const device uint8_t *w [[buffer(0)]],
+                                  const device float *x [[buffer(1)]],
+                                  device float *y [[buffer(2)]],
+                                  constant uint32_t &k [[buffer(3)]],
+                                  constant uint32_t &n_rows [[buffer(4)]],
+                                  uint gid [[thread_position_in_grid]],
+                                  uint lane [[thread_position_in_threadgroup]],
+                                  uint lsid [[thread_index_in_simdgroup]]) {
+    const uint slot = lane / 32;
+    const uint row_raw = (gid / kGvThreads) * kGvRows + slot;
+    const uint row = row_raw < n_rows ? row_raw : n_rows - 1;
+
+    threadgroup float xt[kGvTile];
+    const uint nblk = k / 32;
+    const uint d_pad = (nblk * 2 + 15u) & ~15u;
+    const device uint8_t *rb = w + (size_t)row * (d_pad + nblk * 32);
+    const device uint8_t *d_arr = rb;
+    const device uint8_t *qs = rb + d_pad;
+    float acc = 0.0f;
+    for (uint tile = 0; tile < k; tile += kGvTile) {
+        const uint tlen = k - tile < kGvTile ? k - tile : kGvTile;
+        for (uint i = lane; i < tlen; i += kGvThreads) xt[i] = x[tile + i];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint c0 = tile / 16;                    /* 16 elems per chunk */
+        const uint c1 = (tile + tlen + 15) / 16;
+        for (uint c = c0 + lsid; c < c1; c += 32) {
+            const float d = h2f(d_arr + c);
+            const uint4 q = *reinterpret_cast<const device uint4 *>(qs + (size_t)c * 16);
+            const int8_t *qi = reinterpret_cast<const int8_t *>(&q);
+            const uint xb = c * 16 - tile;
+            #pragma unroll
+            for (uint i = 0; i < 16; ++i) acc += float(qi[i]) * d * xt[xb + i];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    const float total = simd_sum(acc);
+    if (lsid == 0 && row_raw < n_rows) y[row_raw] = total;
+}
+
+kernel void amg_gemv_q4_k_staged(const device uint8_t *w [[buffer(0)]],
+                                  const device float *x [[buffer(1)]],
+                                  device float *y [[buffer(2)]],
+                                  constant uint32_t &k [[buffer(3)]],
+                                  constant uint32_t &n_rows [[buffer(4)]],
+                                  uint gid [[thread_position_in_grid]],
+                                  uint lane [[thread_position_in_threadgroup]],
+                                  uint lsid [[thread_index_in_simdgroup]]) {
+    const uint slot = lane / 32;
+    const uint row_raw = (gid / kGvThreads) * kGvRows + slot;
+    const uint row = row_raw < n_rows ? row_raw : n_rows - 1;
+
+    threadgroup float xt[kGvTile];
+    const uint nblk = k / 256;
+    const device uint8_t *rb = w + (size_t)row * nblk * 144;
+    const device uint8_t *hdr = rb;
+    const device uint8_t *nib = rb + (size_t)nblk * 16;
+    float acc = 0.0f;
+    uint8_t s0, m0, s1, m1;
+    for (uint tile = 0; tile < k; tile += kGvTile) {
+        const uint tlen = k - tile < kGvTile ? k - tile : kGvTile;
+        for (uint i = lane; i < tlen; i += kGvThreads) xt[i] = x[tile + i];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint c0 = tile / 32;                    /* 32 elems per chunk */
+        const uint c1 = (tile + tlen + 31) / 32;
+        for (uint c = c0 + lsid; c < c1; c += 32) {
+            const uint b = c >> 3;
+            const uint w8 = c & 7;
+            const uint g = w8 >> 1;
+            const uint hlf = w8 & 1;
+            const device uint8_t *h = hdr + (size_t)b * 16;
+            const float d = h2f(h);
+            const float mn = h2f(h + 2);
+            get_scale_min_k4(2 * g + 0, h + 4, s0, m0);
+            get_scale_min_k4(2 * g + 1, h + 4, s1, m1);
+            const float d1 = d * s0, mm1 = mn * m0;
+            const float d2 = d * s1, mm2 = mn * m1;
+            const device uint8_t *q4 = nib + (size_t)b * 128 + (size_t)w8 * 16;
+            const uint xb = 256 * b + 64 * g + 16 * hlf - tile;
+            for (uint i = 0; i < 16; ++i) {
+                acc += (d1 * float(q4[i] & 0xF) - mm1) * xt[xb + i];
+                acc += (d2 * float(q4[i] >> 4) - mm2) * xt[xb + 32 + i];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    const float total = simd_sum(acc);
+    if (lsid == 0 && row_raw < n_rows) y[row_raw] = total;
+}
+
+kernel void amg_gemv_q6_k_staged(const device uint8_t *w [[buffer(0)]],
+                                  const device float *x [[buffer(1)]],
+                                  device float *y [[buffer(2)]],
+                                  constant uint32_t &k [[buffer(3)]],
+                                  constant uint32_t &n_rows [[buffer(4)]],
+                                  uint gid [[thread_position_in_grid]],
+                                  uint lane [[thread_position_in_threadgroup]],
+                                  uint lsid [[thread_index_in_simdgroup]]) {
+    const uint slot = lane / 32;
+    const uint row_raw = (gid / kGvThreads) * kGvRows + slot;
+    const uint row = row_raw < n_rows ? row_raw : n_rows - 1;
+
+    threadgroup float xt[kGvTile];
+    const uint nblk = k / 256;
+    const device uint8_t *rb = w + (size_t)row * nblk * 224;
+    const device uint8_t *hdr = rb;
+    const device uint8_t *data = rb + (size_t)nblk * 32;
+    float acc = 0.0f;
+    for (uint tile = 0; tile < k; tile += kGvTile) {
+        const uint tlen = k - tile < kGvTile ? k - tile : kGvTile;
+        for (uint i = lane; i < tlen; i += kGvThreads) xt[i] = x[tile + i];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint c0 = tile / 64;                    /* 64 elems per group */
+        const uint c1 = (tile + tlen + 63) / 64;
+        for (uint c = c0 + lsid; c < c1; c += 32) {
+            const uint b = c >> 2;
+            const uint grp = c & 3;
+            const uint n = (grp >> 1) * 128;
+            const uint n_off = (grp >> 1) * 8;
+            const uint l0 = (grp & 1) * 16;
+            const uint isi = grp & 1;
+            const device uint8_t *h = hdr + (size_t)b * 32;
+            const float d = h2f(h + 16);
+            const device int8_t *sc = reinterpret_cast<const device int8_t *>(h);
+            const float s1 = d * float(sc[n_off + isi + 0]);
+            const float s2 = d * float(sc[n_off + isi + 2]);
+            const float s3 = d * float(sc[n_off + isi + 4]);
+            const float s4 = d * float(sc[n_off + isi + 6]);
+            const device uint8_t *g48 = data + (size_t)b * 192 + (size_t)grp * 48;
+            const device uint8_t *ql_lo = g48;
+            const device uint8_t *ql_hi = g48 + 16;
+            const device uint8_t *qh = g48 + 32;
+            const uint xb = 256 * b + n + l0 - tile;
+            for (uint i = 0; i < 16; ++i) {
+                const int q1 = int(ql_lo[i] & 0xF) | (((qh[i] >> 0) & 3) << 4);
+                const int q2 = int(ql_hi[i] & 0xF) | (((qh[i] >> 2) & 3) << 4);
+                const int q3 = int(ql_lo[i] >> 4) | (((qh[i] >> 4) & 3) << 4);
+                const int q4v = int(ql_hi[i] >> 4) | (((qh[i] >> 6) & 3) << 4);
+                acc += s1 * float(q1 - 32) * xt[xb + i];
+                acc += s2 * float(q2 - 32) * xt[xb + 32 + i];
+                acc += s3 * float(q3 - 32) * xt[xb + 64 + i];
+                acc += s4 * float(q4v - 32) * xt[xb + 96 + i];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    const float total = simd_sum(acc);
+    if (lsid == 0 && row_raw < n_rows) y[row_raw] = total;
 }
 
 /* ---- kv write (P2: keeps the whole step on-GPU) ----------------------- */

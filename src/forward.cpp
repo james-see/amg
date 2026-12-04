@@ -176,7 +176,9 @@ bool forward_once(const ModelGraph &g, const ModelHyperparams &hp,
          uint64_t(n_heads) * 128, 128);
   };
 
-  /* Quantized GEMV: y[rows] = W(rows x k) * x(k). */
+  /* Quantized GEMV: y[rows] = W(rows x k) * x(k). Non-staged wide-load
+   * kernels (the tgmem-staged variant measured slower: 8KB/group cost
+   * more occupancy than the x re-reads cost bandwidth). */
   auto gemv = [&](const TensorRef *w, uint64_t xin, uint64_t yout) -> bool {
     const uint32_t k = uint32_t(w->dims[0]);
     const uint32_t rows = uint32_t(w->dims[1]);
@@ -191,7 +193,8 @@ bool forward_once(const ModelGraph &g, const ModelHyperparams &hp,
     }
     push(kname, {aid, aid, aid},
          {W + w->arena_offset, A + xin, A + yout},
-         {bytes(&k, 4), bytes(&rows, 4)}, uint64_t(rows) * 32, 32);
+         {bytes(&k, 4), bytes(&rows, 4)},
+         ((rows + 1) / 2) * 64, 64);
     return true;
   };
 
