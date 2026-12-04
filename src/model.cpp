@@ -4,6 +4,8 @@
 #include <cstring>
 #include <map>
 
+#include "dequant.hpp"
+
 namespace amg {
 
 namespace {
@@ -63,9 +65,14 @@ bool ModelGraph::build(const GgufFile &f, const ModelHyperparams &hp, std::strin
     r.name = name;
     r.ggml_type = info.type;
     r.dims = info.dims;
-    r.nbytes = info.data_size;
+    /* P2: arena layout is the repacked (GPU-wide-load) layout; nbytes is
+     * its size. src stays the raw GGUF row stream (mmap). */
+    const uint64_t k = info.dims.empty() ? 0 : info.dims[0];
+    const uint64_t rows = info.dims.size() < 2 ? 1 : info.dims[1];
+    const uint64_t rp = amg::repacked_row_bytes(info.type, k);
+    r.nbytes = rp ? rp * rows : info.data_size;
     r.src = f.tensor_data(info);
-    if (!r.nbytes || !r.src) {
+    if (!info.data_size || !r.src) {
       fail(std::string("tensor '") + name + "' has unknown size or unreadable data");
       return false;
     }
@@ -138,7 +145,27 @@ uint64_t ModelGraph::repack(uint8_t *dst_base, std::string *err) const {
   for (const auto &t : tensors_) {
     if (t.tied) continue; /* aliased to another tensor */
     uint8_t *dst = dst_base + t.arena_offset;
-    std::memcpy(dst, t.src, size_t(t.nbytes));
+    const uint64_t k = t.dims.empty() ? 0 : t.dims[0];
+    const uint64_t rows = t.dims.size() < 2 ? 1 : t.dims[1];
+    /* raw row stride from the GGUF block geometry */
+    uint64_t belem = 1, bbytes = 4;
+    switch (t.ggml_type) {
+      case 0: belem = 1; bbytes = 4; break;
+      case 1: belem = 1; bbytes = 2; break;
+      case 8: belem = 32; bbytes = 34; break;
+      case 12: belem = 256; bbytes = 144; break;
+      case 14: belem = 256; bbytes = 210; break;
+      default: break;
+    }
+    const uint64_t raw_stride = k / belem * bbytes;
+    const uint64_t rep_stride = amg::repacked_row_bytes(t.ggml_type, k);
+    if (rep_stride) {
+      for (uint64_t r = 0; r < rows; ++r) {
+        repack_row(t.ggml_type, t.src + r * raw_stride, dst + r * rep_stride, k);
+      }
+    } else {
+      std::memcpy(dst, t.src, size_t(t.nbytes));
+    }
     copied += t.nbytes;
   }
   if (err) err->clear();
@@ -150,13 +177,36 @@ bool ModelGraph::verify(const uint8_t *dst_base, std::string *err) const {
     if (err) *err = "graph is empty";
     return false;
   }
+  /* P2: arena holds the repacked layout; verify by dequanting raw (mmap)
+   * and repacked (arena) rows and comparing exactly -- the repack is a
+   * lossless rearrangement, so every float must match bit-for-bit. */
   auto check = [&](const TensorRef &t) -> bool {
     if (t.tied) return true;
-    if (t.nbytes < 64) return true; /* spot checks need at least a line */
-    const uint8_t *dst = dst_base + t.arena_offset;
-    if (std::memcmp(dst, t.src, 64) != 0) return false;
-    if (std::memcmp(dst + t.nbytes - 64, t.src + t.nbytes - 64, 64) != 0) {
-      return false;
+    const uint64_t k = t.dims.empty() ? 1 : t.dims[0];
+    const uint64_t rows = t.dims.size() < 2 ? 1 : t.dims[1];
+    if (k < 256 || rows == 0) return true;
+    uint64_t belem = 1, bbytes = 4;
+    switch (t.ggml_type) {
+      case 0: belem = 1; bbytes = 4; break;
+      case 1: belem = 1; bbytes = 2; break;
+      case 8: belem = 32; bbytes = 34; break;
+      case 12: belem = 256; bbytes = 144; break;
+      case 14: belem = 256; bbytes = 210; break;
+      default: return true;
+    }
+    const uint64_t raw_stride = k / belem * bbytes;
+    const uint64_t rep_stride = repacked_row_bytes(t.ggml_type, k);
+    std::vector<float> a(k), b(k);
+    for (uint64_t r : {0ull, rows / 2, rows - 1}) {
+      const uint8_t *raw = t.src + r * raw_stride;
+      const uint8_t *rep = dst_base + t.arena_offset + r * (rep_stride ? rep_stride : raw_stride);
+      if (!dequant_row(t.ggml_type, raw, k, a.data())) return false;
+      if (rep_stride) {
+        dequant_row_repacked(t.ggml_type, rep, k, b.data());
+      } else {
+        dequant_row(t.ggml_type, rep, k, b.data());
+      }
+      if (std::memcmp(a.data(), b.data(), size_t(k) * 4) != 0) return false;
     }
     return true;
   };

@@ -10,6 +10,7 @@
 
 #include "gguf.hpp"
 #include "gguf_writer.hpp"
+#include "dequant.hpp"
 #include "model.hpp"
 #include "model_plan.hpp"
 
@@ -172,7 +173,25 @@ int main() {
   /* Spot-check content: blk.0.attn_q bytes must match the source pattern. */
   const amg::TensorRef *q0 = g.find("blk.0.attn_q.weight");
   CHECK(q0 != nullptr);
-  CHECK(std::memcmp(arena.data() + q0->arena_offset, q0->src, 64) == 0);
+  {
+    /* Repacked rows must dequant identically to raw rows (lossless). */
+    const uint64_t k = q0->dims[0];
+    std::vector<float> raw(k), rep(k);
+    amg::dequant_row(q0->ggml_type, q0->src, k, raw.data());
+    amg::dequant_row_repacked(q0->ggml_type, arena.data() + q0->arena_offset,
+                              k, rep.data());
+    CHECK(std::memcmp(raw.data(), rep.data(), size_t(k) * 4) == 0);
+  }
+  const amg::TensorRef *g0 = g.find("blk.0.ffn_gate.weight");
+  CHECK(g0 != nullptr);
+  {
+    const uint64_t k = g0->dims[0];
+    std::vector<float> raw(k), rep(k);
+    amg::dequant_row(g0->ggml_type, g0->src, k, raw.data());
+    amg::dequant_row_repacked(g0->ggml_type, arena.data() + g0->arena_offset,
+                              k, rep.data());
+    CHECK(std::memcmp(raw.data(), rep.data(), size_t(k) * 4) == 0);
+  }
 
   /* Broken fixture: layer 1 absent -> build fails with the tensor name. */
   amg::GgufFile fb = amg::gguf_parse(broken_path, &err);

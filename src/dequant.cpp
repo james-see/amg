@@ -168,4 +168,163 @@ void gemv_ref(uint32_t ggml_type, const uint8_t *w_blocks, uint64_t rows,
   }
 }
 
+/* ---- P2 repack ----------------------------------------------------------- */
+
+static uint64_t align16(uint64_t x) { return (x + 15) & ~15ull; }
+
+uint64_t repacked_row_bytes(uint32_t t, uint64_t k) {
+  switch (t) {
+    case 8: {
+      const uint64_t nb = k / 32;
+      return align16(nb * 2) + nb * 32;
+    }
+    case 12: {
+      const uint64_t nb = k / 256;
+      return nb * 16 + nb * 128; /* hdr + nibbles (same total as raw) */
+    }
+    case 14: {
+      const uint64_t nb = k / 256;
+      return nb * 32 + nb * 192; /* hdr + 4 data groups per block */
+    }
+    default:
+      return 0; /* F32/F16/BF16 pass through raw */
+  }
+}
+
+void repack_row(uint32_t t, const uint8_t *src, uint8_t *dst, uint64_t k) {
+  switch (t) {
+    case 8: { /* q8_0: [d padded][qs] */
+      const uint64_t nb = k / 32;
+      const uint64_t d_pad = align16(nb * 2);
+      const BlockQ8_0 *b = reinterpret_cast<const BlockQ8_0 *>(src);
+      for (uint64_t i = 0; i < nb; ++i) {
+        std::memcpy(dst + i * 2, &b[i].d, 2);
+        std::memcpy(dst + d_pad + i * 32, b[i].qs, 32);
+      }
+      return;
+    }
+    case 12: { /* q4_k: [hdr 16B][nib 128B] */
+      const uint64_t nb = k / 256;
+      const BlockQ4_K *b = reinterpret_cast<const BlockQ4_K *>(src);
+      for (uint64_t i = 0; i < nb; ++i) {
+        uint8_t *h = dst + i * 16;
+        std::memcpy(h + 0, &b[i].d, 2);
+        std::memcpy(h + 2, &b[i].dmin, 2);
+        std::memcpy(h + 4, b[i].scales, 12);
+        std::memcpy(dst + nb * 16 + i * 128, b[i].qs, 128);
+      }
+      return;
+    }
+    case 14: { /* q6_k: [hdr: sc16 + d][data: 4x48B per block] */
+      const uint64_t nb = k / 256;
+      const BlockQ6_K *b = reinterpret_cast<const BlockQ6_K *>(src);
+      uint8_t *data = dst + nb * 32;
+      for (uint64_t i = 0; i < nb; ++i) {
+        uint8_t *h = dst + i * 32;
+        std::memcpy(h + 0, b[i].scales, 16);
+        std::memcpy(h + 16, &b[i].d, 2);
+        /* 4 groups: (n, l0) for n in {0,128}, l0 in {0,16}:
+         * [ql(n_off + l0 .. +16)][ql(n_off + l0+32 .. +16)][qh(n_offq + l0 .. +16)] */
+        const uint8_t *ql = b[i].ql;
+        const uint8_t *qh = b[i].qh;
+        for (uint32_t grp = 0; grp < 4; ++grp) {
+          const uint64_t no = (grp / 2) * 64;   /* ql offset for n */
+          const uint64_t nq = (grp / 2) * 32;   /* qh offset for n */
+          const uint32_t l0 = (grp % 2) * 16;
+          uint8_t *g = data + i * 192 + grp * 48;
+          std::memcpy(g + 0, ql + no + l0, 16);
+          std::memcpy(g + 16, ql + no + l0 + 32, 16);
+          std::memcpy(g + 32, qh + nq + l0, 16);
+        }
+      }
+      return;
+    }
+    default:
+      return;
+  }
+}
+
+void dequant_row_repacked(uint32_t t, const uint8_t *src, uint64_t k,
+                          float *out) {
+  switch (t) {
+    case 8: {
+      const uint64_t nb = k / 32;
+      const uint64_t d_pad = align16(nb * 2);
+      for (uint64_t i = 0; i < nb; ++i) {
+        const float d = fp16_to_fp32(
+            uint16_t(src[i * 2]) | (uint16_t(src[i * 2 + 1]) << 8));
+        for (uint32_t j = 0; j < 32; ++j) {
+          out[i * 32 + j] =
+              float(reinterpret_cast<const int8_t *>(src + d_pad)[i * 32 + j]) * d;
+        }
+      }
+      return;
+    }
+    case 12: {
+      const uint64_t nb = k / 256;
+      const uint8_t *nib = src + nb * 16;
+      for (uint64_t i = 0; i < nb; ++i) {
+        const uint8_t *h = src + i * 16;
+        const float d = fp16_to_fp32(uint16_t(h[0]) | (uint16_t(h[1]) << 8));
+        const float mn = fp16_to_fp32(uint16_t(h[2]) | (uint16_t(h[3]) << 8));
+        const uint8_t *sc = h + 4;
+        const uint8_t *q = nib + i * 128;
+        float *y = out + i * 256;
+        uint32_t is = 0;
+        uint8_t s0, m0, s1, m1;
+        for (uint32_t g = 0; g < 4; ++g) {
+          get_scale_min_k4(is + 0, sc, &s0, &m0);
+          get_scale_min_k4(is + 1, sc, &s1, &m1);
+          const float d1 = d * s0, mm1 = mn * m0;
+          const float d2 = d * s1, mm2 = mn * m1;
+          for (uint32_t l = 0; l < 32; ++l) {
+            y[g * 64 + l] = d1 * float(q[l] & 0xF) - mm1;
+          }
+          for (uint32_t l = 0; l < 32; ++l) {
+            y[g * 64 + 32 + l] = d2 * float(q[l] >> 4) - mm2;
+          }
+          q += 32;
+          is += 2;
+        }
+      }
+      return;
+    }
+    case 14: {
+      const uint64_t nb = k / 256;
+      const uint8_t *data = src + nb * 32;
+      for (uint64_t i = 0; i < nb; ++i) {
+        const uint8_t *h = src + i * 32;
+        const float d = fp16_to_fp32(uint16_t(h[16]) | (uint16_t(h[17]) << 8));
+        const int8_t *sc = reinterpret_cast<const int8_t *>(h);
+        float *y = out + i * 256;
+        for (uint32_t grp = 0; grp < 4; ++grp) {
+          const uint32_t n = (grp / 2) * 128;
+          const uint32_t n_off = (grp / 2) * 8;
+          const uint32_t l0 = (grp % 2) * 16;
+          const uint32_t isi = l0 / 16; /* 0 or 1 */
+          const uint8_t *g = data + i * 192 + grp * 48;
+          const float s1 = d * sc[n_off + isi + 0];
+          const float s2 = d * sc[n_off + isi + 2];
+          const float s3 = d * sc[n_off + isi + 4];
+          const float s4 = d * sc[n_off + isi + 6];
+          for (uint32_t j = 0; j < 16; ++j) {
+            const int q1 = int(g[j] & 0xF) | (((g[32 + j] >> 0) & 3) << 4);
+            const int q2 = int(g[16 + j] & 0xF) | (((g[32 + j] >> 2) & 3) << 4);
+            const int q3 = int(g[j] >> 4) | (((g[32 + j] >> 4) & 3) << 4);
+            const int q4v = int(g[16 + j] >> 4) | (((g[32 + j] >> 6) & 3) << 4);
+            y[n + l0 + j] = s1 * float(q1 - 32);
+            y[n + l0 + 32 + j] = s2 * float(q2 - 32);
+            y[n + l0 + 64 + j] = s3 * float(q3 - 32);
+            y[n + l0 + 96 + j] = s4 * float(q4v - 32);
+          }
+        }
+      }
+      return;
+    }
+    default:
+      dequant_row(t, src, k, out); /* pass-through types */
+      return;
+  }
+}
+
 }  // namespace amg

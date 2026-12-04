@@ -53,4 +53,28 @@ bool dequant_row(uint32_t ggml_type, const uint8_t *blocks, uint64_t n_elements,
 void gemv_ref(uint32_t ggml_type, const uint8_t *w_blocks, uint64_t rows,
               uint64_t k, const float *x, float *out);
 
+/* ---- P2 repack: GPU-friendly layouts for wide (uint4) loads ------------
+ *
+ * The decode GEMV reads each weight row once per token; the raw GGUF block
+ * layout forces 1-byte-per-lane loads. At load time, amg rewrites each
+ * row into a scale-separated layout (lossless; dequant math identical):
+ *
+ *   q8_0 row: [d: nblk*2B, padded to 16] [qs: nblk*32B]
+ *             16B chunk c -> elements [16c,16c+16), block c/2, d[c/2]
+ *   q4_k row: [hdr: nblk*16B (d,dmin,scales[12])] [nib: nblk*128B]
+ *             16B chunk c of nib -> block c/8, group c/16, half (c/8)&1
+ *   q6_k row: [hdr: nblk*32B (scales[16] @0, d @16)] [data: nblk*192B]
+ *             data block b holds 4 48B groups (n in {0,128} x l0 in
+ *             {0,16}): [ql(l0..16)][ql(l0+32..)][qh(l0..16)]
+ *             16B chunk c -> block c/4, group c%4
+ */
+uint64_t repacked_row_bytes(uint32_t ggml_type, uint64_t k);
+/* dst must hold repacked_row_bytes(type, k). src is the raw GGUF row. */
+void repack_row(uint32_t ggml_type, const uint8_t *src, uint8_t *dst,
+                uint64_t k);
+/* Reference dequant of a REPACKED row (verify + tests; the GPU kernels
+ * mirror this math exactly). */
+void dequant_row_repacked(uint32_t ggml_type, const uint8_t *src, uint64_t k,
+                          float *out);
+
 }  // namespace amg

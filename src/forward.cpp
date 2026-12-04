@@ -108,8 +108,8 @@ bool forward_once(const ModelGraph &g, const ModelHyperparams &hp,
   std::vector<amg::KernelDispatch> &q = Q->q;
   auto &patches = Q->patches;
 
-  /* Embedding lookup (CPU v0): runs EVERY token -- must stay outside the
-   * build-once block below. */
+  /* Embedding lookup (CPU): reads the RAW GGUF row via mmap src -- the
+   * arena holds the repacked layout. Runs every token. */
   const TensorRef *embd = g.find("token_embd.weight");
   if (!embd) return fail("missing token_embd.weight");
   {
@@ -124,7 +124,7 @@ bool forward_once(const ModelGraph &g, const ModelHyperparams &hp,
       default: return fail("unsupported embedding type");
     }
     const uint64_t row_bytes = k / belem * bbytes;
-    const uint8_t *src = arena + W + embd->arena_offset + uint64_t(token) * row_bytes;
+    const uint8_t *src = embd->src + uint64_t(token) * row_bytes;
     if (!dequant_row(embd->ggml_type, src, k,
                      reinterpret_cast<float *>(arena + A + L.x))) {
       return fail("embedding dequant failed");
@@ -416,7 +416,7 @@ bool forward_cpu(const ModelGraph &g, const ModelHyperparams &hp,
 
   auto fp = [&](uint64_t slot) { return arena + A + slot; };
 
-  /* embedding */
+  /* Embedding: raw mmap src (the arena holds the repacked layout). */
   const TensorRef *embd = g.find("token_embd.weight");
   {
     const uint64_t k = embd->dims[0];
@@ -430,14 +430,16 @@ bool forward_cpu(const ModelGraph &g, const ModelHyperparams &hp,
       default: return fail("unsupported embedding type");
     }
     const uint64_t row_bytes = k / belem * bbytes;
-    if (!dequant_row(embd->ggml_type, arena + W + embd->arena_offset +
-                                              uint64_t(token) * row_bytes,
-                     k, x.data())) {
+    if (!dequant_row(embd->ggml_type, embd->src + uint64_t(token) * row_bytes, k,
+                     x.data())) {
       return fail("embedding dequant failed");
     }
     dbg("cpu x", x.data(), k);
   }
 
+  /* Reference GEMV reading the RAW mmap rows (CPU mirror ground truth;
+   * the GPU reads the repacked arena -- both must agree bit-for-bit
+   * because the repack is lossless). */
   auto gemv = [&](const TensorRef *w, const float *xin, float *yout) -> bool {
     const uint64_t k = w->dims[0], rows = w->dims[1];
     uint64_t belem, bbytes;
@@ -452,8 +454,7 @@ bool forward_cpu(const ModelGraph &g, const ModelHyperparams &hp,
     const uint64_t row_bytes = k / belem * bbytes;
     std::vector<float> wrow(k);
     for (uint64_t r = 0; r < rows; ++r) {
-      dequant_row(w->ggml_type, arena + W + w->arena_offset + r * row_bytes, k,
-                  wrow.data());
+      dequant_row(w->ggml_type, w->src + r * row_bytes, k, wrow.data());
       float acc = 0.0f;
       for (uint64_t i = 0; i < k; ++i) acc += wrow[i] * xin[i];
       yout[r] = acc;

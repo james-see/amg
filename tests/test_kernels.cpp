@@ -137,11 +137,18 @@ int main() {
   /* ---- gemv: same accumulation order, small FP margin --------------- */
   auto test_gemv = [&](const char *kname, uint32_t type, uint64_t rows,
                        uint64_t k, uint64_t block_bytes, uint64_t block_elems) {
-    const auto w = random_bytes(rows * (k / block_elems) * block_bytes);
+    /* raw random blocks -> repacked GPU layout; ref reads raw. */
+    const auto w_raw = random_bytes(rows * (k / block_elems) * block_bytes);
+    const uint64_t rep_row = amg::repacked_row_bytes(type, k);
+    std::vector<uint8_t> w_rep(rep_row * rows);
+    for (uint64_t r = 0; r < rows; ++r) {
+      amg::repack_row(type, w_raw.data() + r * (k / block_elems) * block_bytes,
+                      w_rep.data() + r * rep_row, k);
+    }
     const auto x = random_floats(k, -0.5f, 0.5f);
     std::vector<float> ref(rows), got(rows, 0);
-    amg::gemv_ref(type, w.data(), rows, k, x.data(), ref.data());
-    const uint64_t wb = ctx.buffer_create(w.size(), w.data(), &err);
+    amg::gemv_ref(type, w_raw.data(), rows, k, x.data(), ref.data());
+    const uint64_t wb = ctx.buffer_create(w_rep.size(), w_rep.data(), &err);
     const uint64_t xb = ctx.buffer_create(k * 4, x.data(), &err);
     const uint64_t yb = ctx.buffer_create(rows * 4, nullptr, &err);
     uint32_t ku = uint32_t(k), ru = uint32_t(rows);
