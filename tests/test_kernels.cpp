@@ -76,6 +76,7 @@ int main() {
   const char *kernels[] = {
       "amg_dequant_q8_0", "amg_dequant_q4_k", "amg_dequant_q6_k",
       "amg_gemv_q8_0", "amg_gemv_q4_k", "amg_gemv_q6_k",
+      "amg_gemm_q8_0_m", "amg_gemm_q4_k_m", "amg_gemm_q6_k_m",
       "amg_rmsnorm_f32", "amg_rope_neox_f32", "amg_swiglu_f32",
       "amg_add_f32", "amg_rmsnorm_multi_f32", "amg_attn_gqa_simple_f32",
       "amg_kv_write_f32",
@@ -388,6 +389,51 @@ int main() {
       close_enough(got.data(), ref.data(), n, 1e-4, "rmsnorm_multi_bigoffsets");
       ctx.buffer_release(bb);
     }
+  }
+
+  /* ---- P4 batched gemm: y[m][rows] = W x X[m] -------------------------- */
+  {
+    auto test_gemm = [&](const char *kname, uint32_t type, uint64_t rows,
+                         uint64_t k, uint64_t block_bytes, uint64_t block_elems,
+                         uint32_t m_count) {
+      const auto w_raw = random_bytes(rows * (k / block_elems) * block_bytes);
+      const uint64_t rep_row = amg::repacked_row_bytes(type, k);
+      std::vector<uint8_t> w_rep(rep_row * rows);
+      for (uint64_t r = 0; r < rows; ++r) {
+        amg::repack_row(type, w_raw.data() + r * (k / block_elems) * block_bytes,
+                        w_rep.data() + r * rep_row, k);
+      }
+      std::vector<std::vector<float>> xs;
+      for (uint32_t m = 0; m < m_count; ++m) {
+        xs.push_back(random_floats(k, -0.5f, 0.5f));
+      }
+      std::vector<float> flat_x;
+      for (uint32_t m = 0; m < m_count; ++m) {
+        flat_x.insert(flat_x.end(), xs[m].begin(), xs[m].end());
+      }
+      /* reference: per-m gemv_ref */
+      std::vector<float> ref(m_count * rows), got(m_count * rows, 0);
+      for (uint32_t m = 0; m < m_count; ++m) {
+        amg::gemv_ref(type, w_raw.data(), rows, k, xs[m].data(),
+                      ref.data() + size_t(m) * rows);
+      }
+      const uint64_t wb = ctx.buffer_create(w_rep.size(), w_rep.data(), &err);
+      const uint64_t xb = ctx.buffer_create(flat_x.size() * 4, flat_x.data(), &err);
+      const uint64_t yb = ctx.buffer_create(m_count * rows * 4, nullptr, &err);
+      uint32_t ku = uint32_t(k), ru = uint32_t(rows), mu = m_count;
+      CHECK(run(kname, {wb, xb, yb},
+                {{&ku, 4}, {&ru, 4}, {&mu, 4}}, ((rows + 1) / 2) * 64, 64));
+      std::memcpy(got.data(), ctx.buffer_contents(yb), m_count * rows * 4);
+      close_enough(got.data(), ref.data(), m_count * rows, 1e-4, kname);
+      ctx.buffer_release(wb);
+      ctx.buffer_release(xb);
+      ctx.buffer_release(yb);
+    };
+    test_gemm("amg_gemm_q8_0_m", 8, 9, 2560, 34, 32, 1);
+    test_gemm("amg_gemm_q8_0_m", 8, 9, 2560, 34, 32, 3);
+    test_gemm("amg_gemm_q4_k_m", 12, 7, 2560, 144, 256, 3);
+    test_gemm("amg_gemm_q4_k_m", 12, 7, 4096, 144, 256, 3); /* o-proj shape */
+    test_gemm("amg_gemm_q6_k_m", 14, 5, 9728, 210, 256, 3); /* down shape */
   }
 
   if (g_failures) {

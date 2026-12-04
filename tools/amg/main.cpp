@@ -550,6 +550,128 @@ static int cmd_fwdcmp(const char *path, const char *ptext, uint32_t gen_tokens) 
   return 0;
 }
 
+static int cmd_fwdcmp_batch(const char *path, const char *ptext) {
+  std::string err;
+  amg::GgufFile f = amg::gguf_parse(path, &err);
+  if (!f.version()) {
+    std::fprintf(stderr, "amg fwdcmp: %s\n", err.c_str());
+    return 1;
+  }
+  amg::ModelHyperparams hp = amg::extract_hyperparams(f);
+  amg::ModelGraph g;
+  if (!g.build(f, hp, &err)) {
+    std::fprintf(stderr, "amg fwdcmp: %s\n", err.c_str());
+    return 1;
+  }
+  amg::Tokenizer tok;
+  if (!tok.build(f, &err)) {
+    std::fprintf(stderr, "amg fwdcmp: %s\n", err.c_str());
+    return 1;
+  }
+  const uint32_t max_ctx = 512;
+  amg::ModelPlan plan = amg::plan_arena(hp, g.weights_bytes(), max_ctx);
+  amg::MetalContext ctx;
+  if (!ctx.create(&err)) {
+    std::fprintf(stderr, "amg fwdcmp: %s\n", err.c_str());
+    return 1;
+  }
+  const char *kernels[] = {
+      "amg_rmsnorm_multi_f32", "amg_rope_neox_f32", "amg_attn_gqa_simple_f32",
+      "amg_add_f32",           "amg_swiglu_f32",    "amg_kv_write_f32",
+      "amg_gemv_q8_0",         "amg_gemv_q4_k",     "amg_gemv_q6_k",
+      "amg_gemm_q8_0_m",       "amg_gemm_q4_k_m",   "amg_gemm_q6_k_m",
+      "amg_attn_scores_m",     "amg_attn_softmax_m", "amg_attn_av_m",
+      "amg_rope_m_f32",        "amg_kv_write_m_f32",
+      "amg_dequant_q8_0",      "amg_dequant_q4_k",  "amg_dequant_q6_k",
+  };
+  if (!ctx.metallib_load(amg::embedded::metallib, amg::embedded::metallib_len,
+                        &err)) {
+    std::fprintf(stderr, "amg fwdcmp: %s\n", err.c_str());
+    return 1;
+  }
+  for (const char *k : kernels) {
+    if (!ctx.kernel_load(k, &err)) {
+      std::fprintf(stderr, "amg fwdcmp: %s\n", err.c_str());
+      return 1;
+    }
+  }
+  if (!ctx.arena_create(plan.total, &err)) {
+    std::fprintf(stderr, "amg fwdcmp: %s\n", err.c_str());
+    return 1;
+  }
+  std::vector<amg::ArenaRegionSpec> regs;
+  for (const auto &r : plan.regions) regs.push_back({r.name, r.offset, r.bytes});
+  ctx.arena_set_regions(std::move(regs));
+  uint8_t *arena = static_cast<uint8_t *>(ctx.arena_ptr());
+  if (g.repack(arena + plan.regions[0].offset, &err) == 0) return 1;
+  amg::ForwardLayout L;
+  if (!L.build(hp, plan, max_ctx)) return 1;
+
+  const std::string text =
+      std::string("<|im_start|>user\n") + ptext + "<|im_end|>\n<|im_start|>assistant\n";
+  std::vector<int32_t> ids = tok.encode(text);
+  const uint32_t start = 0; /* batch over the first M prompt tokens */
+  const uint32_t M = getenv("AMG_BATCH_M") ? uint32_t(atoi(getenv("AMG_BATCH_M"))) : 5;
+  if (M > ids.size()) {
+    std::fprintf(stderr, "amg fwdcmp: prompt too short for M=%u\n", M);
+    return 1;
+  }
+
+  /* CPU mirror ground truth: positions 0..M-1, capturing logits each. */
+  std::vector<std::vector<float>> cpu_logits;
+  for (uint32_t p = 0; p < M; ++p) {
+    if (!amg::forward_cpu(g, hp, arena, L, uint32_t(ids[p]), p, &err, nullptr)) {
+      std::fprintf(stderr, "amg fwdcmp: cpu: %s\n", err.c_str());
+      return 1;
+    }
+    const float *lg = reinterpret_cast<const float *>(arena + L.act_base + L.logits);
+    cpu_logits.emplace_back(lg, lg + hp.vocab_size);
+  }
+
+  /* GPU batch pass over the same tokens at the same positions. */
+  std::vector<int32_t> batch(ids.begin(), ids.begin() + M);
+
+  /* GPU batch verify pass over the same tokens. */
+  const auto t0 = std::chrono::steady_clock::now();
+  if (!amg::forward_batch(g, hp, ctx, arena, ctx.arena_buffer_id(), L,
+                          batch.data(), M, start, &err)) {
+    std::fprintf(stderr, "amg fwdcmp: batch: %s\n", err.c_str());
+    return 1;
+  }
+  const auto t1 = std::chrono::steady_clock::now();
+
+  int fails = 0;
+  for (uint32_t m = 0; m < M; ++m) {
+    const float *gl = reinterpret_cast<const float *>(
+        arena + L.act_base + L.blogits + uint64_t(m) * hp.vocab_size * 4);
+    double worst = 0.0;
+    int32_t g_best = 0, c_best = 0;
+    float gb = gl[0], cb = cpu_logits[start + m][0];
+    for (uint32_t i = 1; i < hp.vocab_size; ++i) {
+      if (gl[i] > gb) { gb = gl[i]; g_best = int32_t(i); }
+      if (cpu_logits[start + m][i] > cb) { cb = cpu_logits[start + m][i]; c_best = int32_t(i); }
+    }
+    for (uint32_t i = 0; i < hp.vocab_size; ++i) {
+      const double denom = std::max(1.0, std::fabs(double(cpu_logits[start + m][i])));
+      const double e = std::fabs(double(gl[i]) - double(cpu_logits[start + m][i])) / denom;
+      if (e > worst) worst = e;
+    }
+    const bool ok = worst <= 1e-3 && g_best == c_best;
+    std::printf("pos %u: logits worst rel err %.3g, argmax %s (%d vs %d)%s\n",
+                start + m, worst, g_best == c_best ? "match" : "MISMATCH",
+                g_best, c_best, ok ? "" : "  <-- DIVERGENT");
+    if (!ok) ++fails;
+  }
+  std::printf("batch pass: %u tokens, %.1f ms GPU-side queue+run\n", M,
+              std::chrono::duration<double, std::milli>(t1 - t0).count());
+  if (fails) {
+    std::printf("%d/%u positions divergent\n", fails, M);
+    return 1;
+  }
+  std::printf("batch verify matches CPU mirror\n");
+  return 0;
+}
+
 static int cmd_fwdcmp_full(const char *path, const char *ptext) {
   std::string err;
   amg::GgufFile f = amg::gguf_parse(path, &err);
@@ -826,6 +948,13 @@ int main(int argc, char **argv) {
     }
     if (gen_tokens > 0) return cmd_fwdcmp(argv[2], prompt, gen_tokens);
     return cmd_fwdcmp_full(argv[2], prompt);
+  }
+  if (cmd == "fwdcmp-batch" && argc >= 3) {
+    const char *prompt = "Say hello.";
+    for (int a = 3; a < argc; ++a) {
+      if (std::string(argv[a]) == "--prompt" && a + 1 < argc) prompt = argv[++a];
+    }
+    return cmd_fwdcmp_batch(argv[2], prompt);
   }
   if (cmd == "chat" && argc >= 3) {
     const char *path = argv[2];

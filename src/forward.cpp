@@ -1,6 +1,9 @@
 #include "forward.hpp"
 
+#include <chrono>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 #include "dequant.hpp"
@@ -12,6 +15,13 @@ namespace {
 constexpr uint32_t kGroup = 128; /* threads per threadgroup for batched ops */
 
 uint64_t align16(uint64_t x) { return (x + 15) & ~15ull; }
+
+/* helper for the batch debug dump */
+inline uint32_t n_pos_debug(uint32_t m, uint32_t start) {
+  (void)m;
+  (void)start;
+  return 4; /* dump a few raw scores */
+}
 
 /* Layer-0 intermediate dump for fwdcmp bisecting (env AMG_DEBUG_DUMP=1). */
 bool debug_dump() {
@@ -72,6 +82,21 @@ bool ForwardLayout::build(const ModelHyperparams &hp, const ModelPlan &plan,
   /* P2 attention scratch: scores [nq * max_ctx] + denom [nq] */
   scores = slot(uint64_t(hp.head_count) * max_ctx);
   denom = slot(nq);
+  /* P4 batch slots (M = kMaxVerifyM parallel streams) */
+  bx = slot(kMaxVerifyM * hidden);
+  bh = slot(kMaxVerifyM * hidden);
+  bq = slot(kMaxVerifyM * nq);
+  bk = slot(kMaxVerifyM * nkvq);
+  bv = slot(kMaxVerifyM * nkvq);
+  battn = slot(kMaxVerifyM * nq);
+  bo = slot(kMaxVerifyM * hidden);
+  bnorm = slot(kMaxVerifyM * hidden);
+  bgate = slot(kMaxVerifyM * ffn);
+  bup = slot(kMaxVerifyM * ffn);
+  bact = slot(kMaxVerifyM * ffn);
+  blogits = slot(kMaxVerifyM * vocab);
+  bscores = slot(kMaxVerifyM * hp.head_count * (max_ctx + kMaxVerifyM));
+  bdenom = slot(kMaxVerifyM * nq);
   act_bytes = align16(off);
 
   kv_row = nkvq * f;
@@ -356,6 +381,244 @@ int32_t greedy_argmax(const uint8_t *arena, const ForwardLayout &L,
     }
   }
   return best;
+}
+
+/* ---- P4: batched verify pass ----------------------------------------------
+ * Processes m_count tokens at positions start..start+m_count-1 in ONE
+ * dispatch batch (weights stream once for all M). Writes their KV entries
+ * and leaves per-token logits at blogits + m*vocab.
+ *
+ * The queue is REBUILT per call with the real m_count/start (the P2
+ * patch-cache isn't worth the complexity here: ~0.5 ms of CPU build vs
+ * ~10 ms of GPU pass, amortized over K+1 tokens). */
+bool forward_batch(const ModelGraph &g, const ModelHyperparams &hp,
+                   MetalContext &ctx, uint8_t *arena, uint64_t arena_id,
+                   const ForwardLayout &L, const int32_t *tokens,
+                   uint32_t m_count, uint32_t start, std::string *err) {
+  const auto fail = [&](const std::string &m) {
+    if (err) *err = m;
+    return false;
+  };
+  if (m_count == 0 || m_count > ForwardLayout::kMaxVerifyM) {
+    return fail("m_count out of range");
+  }
+  if (uint64_t(start) + m_count > L.max_ctx) {
+    return fail("batch runs past planned KV capacity");
+  }
+  const uint64_t A = L.act_base;
+  const uint64_t W = L.weights_base;
+  const uint64_t aid = arena_id;
+
+  /* embeddings: CPU dequant per m into bx (raw mmap rows). */
+  const TensorRef *embd = g.find("token_embd.weight");
+  if (!embd) return fail("missing token_embd.weight");
+  {
+    const uint64_t k = embd->dims[0];
+    uint64_t belem, bbytes;
+    switch (embd->ggml_type) {
+      case 8: belem = 32; bbytes = 34; break;
+      case 12: belem = 256; bbytes = 144; break;
+      case 14: belem = 256; bbytes = 210; break;
+      case 0: belem = 1; bbytes = 4; break;
+      case 1: belem = 1; bbytes = 2; break;
+      default: return fail("unsupported embedding type");
+    }
+    const uint64_t row_bytes = k / belem * bbytes;
+    for (uint32_t m = 0; m < m_count; ++m) {
+      const uint8_t *src = embd->src + uint64_t(tokens[m]) * row_bytes;
+      if (!dequant_row(embd->ggml_type, src, k,
+                       reinterpret_cast<float *>(arena + A + L.bx + uint64_t(m) * k * 4))) {
+        return fail("embedding dequant failed");
+      }
+    }
+  }
+
+  std::vector<amg::KernelDispatch> q;
+  q.reserve(size_t(hp.block_count) * 16 + 8);
+  auto push = [&](const char *name, std::vector<uint64_t> bufs,
+                  std::vector<uint64_t> offs,
+                  std::vector<std::vector<uint8_t>> args, uint64_t grid,
+                  uint32_t group) {
+    q.push_back(amg::KernelDispatch{name, std::move(bufs), std::move(offs),
+                                    std::move(args), grid, group});
+  };
+  auto bytes = [](const void *p, size_t n) {
+    const uint8_t *b = static_cast<const uint8_t *>(p);
+    return std::vector<uint8_t>(b, b + n);
+  };
+
+  const uint32_t nq = hp.head_count;
+  const uint32_t nkv = hp.head_count_kv;
+  const uint32_t hd = hp.head_dim();
+  const uint32_t hidden = hp.embedding_length;
+  const uint32_t ffn = hp.feed_forward_length;
+  const uint32_t M = m_count;
+  const uint32_t n_max = start + M; /* largest attention window */
+  const float theta = float(hp.rope_freq_base ? hp.rope_freq_base : 1000000.0);
+  const float eps = float(hp.rms_eps);
+  const uint32_t kv_row = nkv * hd;
+
+  auto rmsnorm_b = [&](const TensorRef *w, uint64_t xin, uint64_t yout) {
+    push("amg_rmsnorm_multi_f32", {aid, aid, aid},
+         {A + xin, W + w->arena_offset, A + yout},
+         {bytes(&hidden, 4), bytes(&M, 4), bytes(&eps, 4), bytes(&hidden, 4)},
+         uint64_t(M) * 128, 128);
+  };
+  auto gemm_b = [&](const TensorRef *w, uint64_t xin, uint64_t yout) -> bool {
+    const uint32_t k = uint32_t(w->dims[0]);
+    const uint32_t rows = uint32_t(w->dims[1]);
+    const char *kname;
+    switch (w->ggml_type) {
+      case 8: kname = "amg_gemm_q8_0_m"; break;
+      case 12: kname = "amg_gemm_q4_k_m"; break;
+      case 14: kname = "amg_gemm_q6_k_m"; break;
+      default: return fail("unsupported gemm type");
+    }
+    push(kname, {aid, aid, aid},
+         {W + w->arena_offset, A + xin, A + yout},
+         {bytes(&k, 4), bytes(&rows, 4), bytes(&M, 4)},
+         ((rows + 1) / 2) * 64, 64);
+    return true;
+  };
+
+  for (uint32_t l = 0; l < hp.block_count; ++l) {
+    const TensorRef *attn_norm = g.find("blk." + std::to_string(l) + ".attn_norm.weight");
+    const TensorRef *attn_q = g.find("blk." + std::to_string(l) + ".attn_q.weight");
+    const TensorRef *attn_k = g.find("blk." + std::to_string(l) + ".attn_k.weight");
+    const TensorRef *attn_v = g.find("blk." + std::to_string(l) + ".attn_v.weight");
+    const TensorRef *attn_o = g.find("blk." + std::to_string(l) + ".attn_output.weight");
+    const TensorRef *attn_q_norm = g.find("blk." + std::to_string(l) + ".attn_q_norm.weight");
+    const TensorRef *attn_k_norm = g.find("blk." + std::to_string(l) + ".attn_k_norm.weight");
+    const TensorRef *ffn_norm = g.find("blk." + std::to_string(l) + ".ffn_norm.weight");
+    const TensorRef *ffn_gate = g.find("blk." + std::to_string(l) + ".ffn_gate.weight");
+    const TensorRef *ffn_up = g.find("blk." + std::to_string(l) + ".ffn_up.weight");
+    const TensorRef *ffn_down = g.find("blk." + std::to_string(l) + ".ffn_down.weight");
+    if (!attn_norm || !attn_q || !attn_k || !attn_v || !attn_o || !attn_q_norm ||
+        !attn_k_norm || !ffn_norm || !ffn_gate || !ffn_up || !ffn_down) {
+      return fail("missing tensor in layer " + std::to_string(l));
+    }
+
+    rmsnorm_b(attn_norm, L.bx, L.bh);
+    if (!gemm_b(attn_q, L.bh, L.bq)) return false;
+    if (!gemm_b(attn_k, L.bh, L.bk)) return false;
+    if (!gemm_b(attn_v, L.bh, L.bv)) return false;
+
+    {
+      const uint32_t nvec_q = M * nq;
+      push("amg_rmsnorm_multi_f32", {aid, aid, aid},
+           {A + L.bq, W + attn_q_norm->arena_offset, A + L.bq},
+           {bytes(&hd, 4), bytes(&nvec_q, 4), bytes(&eps, 4), bytes(&hd, 4)},
+           uint64_t(nvec_q) * 128, 128);
+      const uint32_t nvec_k = M * nkv;
+      push("amg_rmsnorm_multi_f32", {aid, aid, aid},
+           {A + L.bk, W + attn_k_norm->arena_offset, A + L.bk},
+           {bytes(&hd, 4), bytes(&nvec_k, 4), bytes(&eps, 4), bytes(&hd, 4)},
+           uint64_t(nvec_k) * 128, 128);
+    }
+
+    {
+      const uint32_t rope_q_cfg[4] = {nq, 0, hd, start};
+      push("amg_rope_m_f32", {aid}, {A + L.bq},
+           {bytes(rope_q_cfg, 16), bytes(&M, 4), bytes(&theta, 4)},
+           uint64_t(M) * nq * (hd / 2), 64);
+      const uint32_t rope_k_cfg[4] = {nkv, 0, hd, start};
+      push("amg_rope_m_f32", {aid}, {A + L.bk},
+           {bytes(rope_k_cfg, 16), bytes(&M, 4), bytes(&theta, 4)},
+           uint64_t(M) * nkv * (hd / 2), 64);
+    }
+
+    push("amg_kv_write_m_f32", {aid, aid, aid, aid},
+         {A + L.bk, A + L.bv, L.kv_k(l), L.kv_v(l)},
+         {bytes(&kv_row, 4), bytes(&start, 4)},
+         uint64_t(M) * kv_row, 64);
+
+    {
+      const uint32_t attn_cfg[4] = {nq, nkv, hd, start};
+      const float scale = 1.0f / std::sqrt(float(hd));
+      push("amg_attn_scores_m", {aid, aid, aid},
+           {A + L.bq, L.kv_k(l), A + L.bscores},
+           {bytes(attn_cfg, 16), bytes(&M, 4), bytes(&scale, 4)},
+           uint64_t(M) * nq * n_max, 64);
+      if (l == 0 && debug_dump()) {
+        if (!ctx.kernel_run_batch(q, err)) return false;
+        for (uint32_t m = 0; m < M; ++m) {
+          std::string t = "b rawsc@" + std::to_string(m) + "h0";
+          dbg(t.c_str(), arena, A + L.bscores + ((size_t)m * nq) * n_max * 4,
+              n_pos_debug(m, start));
+        }
+        q.clear();
+      }
+      push("amg_attn_softmax_m", {aid, aid},
+           {A + L.bscores, A + L.bdenom},
+           {bytes(attn_cfg, 16), bytes(&M, 4)},
+           uint64_t(M) * nq * 32, 32);
+      push("amg_attn_av_m", {aid, aid, aid, aid},
+           {A + L.bscores, L.kv_v(l), A + L.bdenom, A + L.battn},
+           {bytes(attn_cfg, 16), bytes(&M, 4)},
+           uint64_t(M) * nq * hd, 64);
+    }
+
+    if (!gemm_b(attn_o, L.battn, L.bo)) return false;
+    {
+      const uint32_t tot = M * hidden;
+      push("amg_add_f32", {aid, aid, aid},
+           {A + L.bx, A + L.bo, A + L.bx},
+           {bytes(&tot, 4)}, uint64_t(tot), 64);
+    }
+
+    rmsnorm_b(ffn_norm, L.bx, L.bh);
+    if (!gemm_b(ffn_gate, L.bh, L.bgate)) return false;
+    if (!gemm_b(ffn_up, L.bh, L.bup)) return false;
+    {
+      const uint32_t tot = M * ffn;
+      push("amg_swiglu_f32", {aid, aid, aid},
+           {A + L.bgate, A + L.bup, A + L.bact}, {bytes(&tot, 4)},
+           (tot + 63) / 64 * 64, 64);
+    }
+    if (!gemm_b(ffn_down, L.bact, L.bo)) return false;
+    {
+      const uint32_t tot = M * hidden;
+      push("amg_add_f32", {aid, aid, aid},
+           {A + L.bx, A + L.bo, A + L.bx},
+           {bytes(&tot, 4)}, uint64_t(tot), 64);
+    }
+
+    if (debug_dump()) {
+      /* per-layer flush so intermediates are readable */
+      if (!ctx.kernel_run_batch(q, err)) return false;
+      if (l == 0) {
+        for (uint32_t m = 0; m < M; ++m) {
+          std::string t;
+          t = "b h@" + std::to_string(m);
+          dbg(t.c_str(), arena, A + L.bh + uint64_t(m) * hidden * 4, hidden);
+          t = "b q@" + std::to_string(m);
+          dbg(t.c_str(), arena, A + L.bq + uint64_t(m) * nq * hd * 4, nq * hd);
+          t = "b k@" + std::to_string(m);
+          dbg(t.c_str(), arena, A + L.bk + uint64_t(m) * nkv * hd * 4, nkv * hd);
+          t = "b attn@" + std::to_string(m);
+          dbg(t.c_str(), arena, A + L.battn + uint64_t(m) * nq * hd * 4, nq * hd);
+          t = "b x@" + std::to_string(m);
+          dbg(t.c_str(), arena, A + L.bx + uint64_t(m) * hidden * 4, hidden);
+          if (m > 0) {
+            t = "b sc@" + std::to_string(m) + "h0";
+            dbg(t.c_str(), arena,
+                A + L.bscores + ((size_t)m * nq) * n_max * 4, n_max);
+            t = "b kvk1@" + std::to_string(m);
+            dbg(t.c_str(), arena, L.kv_k(0) + 1 * kv_row * 4, 8);
+          }
+        }
+      }
+      q.clear();
+    }
+  }
+
+  const TensorRef *out_norm = g.find("output_norm.weight");
+  const TensorRef *out_head = g.find("output.weight");
+  if (!out_norm || !out_head) return fail("missing final tensors");
+  rmsnorm_b(out_norm, L.bx, L.bnorm);
+  if (!gemm_b(out_head, L.bnorm, L.blogits)) return false;
+
+  return ctx.kernel_run_batch(q, err);
 }
 
 /* ---- CPU mirror (debug bisect) ------------------------------------------- */

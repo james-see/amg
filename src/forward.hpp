@@ -27,6 +27,11 @@ struct ForwardLayout {
   uint64_t x = 0, h = 0, q = 0, k = 0, v = 0, attn = 0, o = 0, norm = 0;
   uint64_t gate = 0, up = 0, act = 0, logits = 0;
   uint64_t scores = 0, denom = 0; /* P2 attention scratch */
+  /* P4 batch slots: M<=8 parallel activation streams for the verify pass. */
+  uint64_t bx = 0, bh = 0, bq = 0, bk = 0, bv = 0, battn = 0, bo = 0;
+  uint64_t bnorm = 0, bgate = 0, bup = 0, bact = 0, blogits = 0;
+  uint64_t bscores = 0, bdenom = 0;
+  static constexpr uint32_t kMaxVerifyM = 8;
   uint64_t act_bytes = 0;
 
   /* KV cache geometry (kv_base-relative). */
@@ -82,6 +87,15 @@ bool forward_once(const ModelGraph &g, const ModelHyperparams &hp,
                   std::string *err,
                   std::vector<std::vector<float>> *snap = nullptr,
                   ForwardQueue *queue = nullptr, double *gpu_seconds = nullptr);
+
+/* P4: batched verify pass — m_count tokens at start..start+m_count-1 in
+ * one dispatch batch. Logits[m] at layout.blogits + m*vocab; KV entries
+ * for all m_count positions written. Queue is rebuilt per call (the CPU
+ * build is noise against the GPU pass). */
+bool forward_batch(const ModelGraph &g, const ModelHyperparams &hp,
+                   MetalContext &ctx, uint8_t *arena, uint64_t arena_id,
+                   const ForwardLayout &layout, const int32_t *tokens,
+                   uint32_t m_count, uint32_t start, std::string *err);
 
 /* Full CPU mirror of the forward pass (same arena weights, exact reference
  * math). Used by `amg fwdcmp` to bisect GPU/CPU divergence layer by layer. */
