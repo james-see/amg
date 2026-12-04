@@ -33,6 +33,8 @@ static void usage() {
       "  amg info <file.gguf> [max_context]        parse GGUF, dump metadata,\n"
       "                                            tensors, and the arena plan\n"
       "  amg bench --selftest                     Metal round-trip self-test\n"
+      "  amg bench --decode <file.gguf> [--tokens N] [--max-ctx N]\n"
+      "                                            timed batch-1 decode loop\n"
       "  amg demo-fixture <out.gguf>               write a synthetic GGUF fixture\n"
       "  amg load <file.gguf> [max_context]        full init: parse, plan,\n"
       "                                            arena, repack + verify\n"
@@ -576,9 +578,10 @@ static int cmd_fwdcmp_full(const char *path, const char *ptext) {
   }
   const char *kernels[] = {
       "amg_rmsnorm_multi_f32", "amg_rope_neox_f32", "amg_attn_gqa_simple_f32",
-      "amg_add_f32",           "amg_swiglu_f32",     "amg_gemv_q8_0",
-      "amg_gemv_q4_k",         "amg_gemv_q6_k",     "amg_dequant_q8_0",
-      "amg_dequant_q4_k",      "amg_dequant_q6_k",
+      "amg_add_f32",           "amg_swiglu_f32",    "amg_kv_write_f32",
+      "amg_attn_scores_f32",    "amg_attn_softmax_f32", "amg_attn_av_f32",
+      "amg_gemv_q8_0",         "amg_gemv_q4_k",     "amg_gemv_q6_k",
+      "amg_dequant_q8_0",      "amg_dequant_q4_k",  "amg_dequant_q6_k",
   };
   for (const char *k : kernels) {
     if (!ctx.kernel_load(k, &err)) {
@@ -671,6 +674,92 @@ static int cmd_fwdcmp_full(const char *path, const char *ptext) {
   return 0;
 }
 
+static int cmd_bench_decode(const char *path, uint32_t tokens, uint32_t max_ctx) {
+  std::string err;
+  amg::GgufFile f = amg::gguf_parse(path, &err);
+  if (!f.version()) {
+    std::fprintf(stderr, "amg bench: %s\n", err.c_str());
+    return 1;
+  }
+  amg::Tokenizer tok;
+  if (!tok.build(f, &err)) {
+    std::fprintf(stderr, "amg bench: %s\n", err.c_str());
+    return 1;
+  }
+  amg_config cfg{};
+  cfg.model_path = path;
+  cfg.max_context_tokens = max_ctx;
+  amg_status st = AMG_OK;
+  amg_model *m = amg_init(&cfg, &st);
+  if (!m) {
+    std::fprintf(stderr, "amg bench: %s\n", amg_status_string(st));
+    return 1;
+  }
+
+  /* Prefill a short fixed prompt, then time a pure decode loop feeding
+   * greedy argmax back in (synthetic continuation). */
+  const std::string prompt = "<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n";
+  std::vector<int32_t> ids = tok.encode(prompt);
+  amg_result res{};
+  {
+    amg_step step{AMG_STEP_PREFILL, ids.data(), uint32_t(ids.size()), 0};
+    if (amg_execute(m, &step) != AMG_OK || amg_synchronize(m, &res) != AMG_OK) {
+      std::fprintf(stderr, "amg bench: prefill failed\n");
+      amg_free(m);
+      return 1;
+    }
+  }
+  const uint32_t vocab = tok.vocab_size();
+  auto argmax = [&](const float *lg) -> int32_t {
+    int32_t best = 0;
+    float bv = lg[0];
+    for (uint32_t i = 1; i < vocab; ++i) {
+      if (lg[i] > bv) {
+        bv = lg[i];
+        best = int32_t(i);
+      }
+    }
+    return best;
+  };
+
+  /* One warm-up step (shader/JIT settle), then timed loop. */
+  int32_t next = argmax(res.logits);
+  uint32_t pos = uint32_t(ids.size());
+  {
+    amg_step step{AMG_STEP_DECODE, &next, 1, pos};
+    amg_execute(m, &step);
+    amg_synchronize(m, &res);
+    ++pos;
+    next = argmax(res.logits);
+  }
+
+  const auto t0 = std::chrono::steady_clock::now();
+  double gpu_total = 0.0;
+  for (uint32_t n = 0; n < tokens; ++n) {
+    amg_step step{AMG_STEP_DECODE, &next, 1, pos};
+    if (amg_execute(m, &step) != AMG_OK || amg_synchronize(m, &res) != AMG_OK) {
+      std::fprintf(stderr, "amg bench: decode failed at %u\n", pos);
+      amg_free(m);
+      return 1;
+    }
+    double g = 0.0;
+    amg_last_gpu_seconds(m, &g);
+    gpu_total += g;
+    ++pos;
+    next = argmax(res.logits);
+  }
+  const auto t1 = std::chrono::steady_clock::now();
+  const double secs = std::chrono::duration<double>(t1 - t0).count();
+
+  std::printf("decode: %u tokens in %.3fs -> %.1f tok/s (batch-1, pos %u)\n",
+              tokens, secs, tokens / secs, pos - 1);
+  std::printf("gpu time: %.1f%% (%.2f ms/token gpu, %.2f ms/token wall)\n",
+              secs > 0 ? 100.0 * gpu_total / secs : 0.0,
+              1000.0 * gpu_total / tokens, 1000.0 * secs / tokens);
+  amg_free(m);
+  return 0;
+}
+
 int main(int argc, char **argv) {
   if (argc < 2) {
     usage();
@@ -685,6 +774,18 @@ int main(int argc, char **argv) {
   }
   if (cmd == "bench" && argc >= 3 && std::string(argv[2]) == "--selftest") {
     return cmd_selftest();
+  }
+  if (cmd == "bench" && argc >= 4 && std::string(argv[2]) == "--decode") {
+    uint32_t tokens = 32, max_ctx = 2048;
+    for (int a = 4; a < argc; ++a) {
+      const std::string opt = argv[a];
+      if (opt == "--tokens" && a + 1 < argc) {
+        tokens = uint32_t(std::strtoul(argv[++a], nullptr, 10));
+      } else if (opt == "--max-ctx" && a + 1 < argc) {
+        max_ctx = uint32_t(std::strtoul(argv[++a], nullptr, 10));
+      }
+    }
+    return cmd_bench_decode(argv[3], tokens, max_ctx);
   }
   if (cmd == "demo-fixture" && argc >= 3) return cmd_fixture(argv[2]);
   if (cmd == "load" && argc >= 3) {

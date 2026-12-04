@@ -297,6 +297,48 @@ bool MetalContext::kernel_run_1d(const char *name,
   return true;
 }
 
+bool MetalContext::kernel_run_batch(const std::vector<KernelDispatch> &dispatches,
+                                    std::string *error, double *gpu_seconds) {
+  @autoreleasepool {
+    id<MTLCommandBuffer> cb = [impl_->queue commandBuffer];
+    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+    const auto bail = [&](const std::string &msg) {
+      [enc endEncoding];
+      if (error) *error = msg;
+      return false;
+    };
+    for (const auto &d : dispatches) {
+      auto it = impl_->pipelines.find(d.name);
+      if (it == impl_->pipelines.end()) {
+        return bail("kernel '" + d.name + "' not loaded");
+      }
+      [enc setComputePipelineState:it->second];
+      for (size_t i = 0; i < d.buffers.size(); ++i) {
+        auto bi = impl_->buffers.find(d.buffers[i]);
+        if (bi == impl_->buffers.end()) {
+          return bail("bad buffer id in batch");
+        }
+        const uint64_t off = i < d.offsets.size() ? d.offsets[i] : 0;
+        [enc setBuffer:bi->second offset:(NSUInteger)off atIndex:i];
+      }
+      for (size_t i = 0; i < d.args.size(); ++i) {
+        [enc setBytes:d.args[i].data()
+                length:(NSUInteger)d.args[i].size()
+               atIndex:d.buffers.size() + i];
+      }
+      [enc dispatchThreads:MTLSizeMake((NSUInteger)d.grid, 1, 1)
+     threadsPerThreadgroup:MTLSizeMake((NSUInteger)d.group, 1, 1)];
+    }
+    [enc endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    if (gpu_seconds) {
+      *gpu_seconds = [cb GPUEndTime] - [cb GPUStartTime];
+    }
+  }
+  return true;
+}
+
 bool MetalContext::selftest(std::string *error, double *ms_submit_to_wait) {
   @autoreleasepool {
     if (!impl_->selftest_ps) {

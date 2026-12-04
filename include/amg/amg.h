@@ -82,7 +82,8 @@ typedef struct amg_model amg_model;
  * library. Returns NULL on failure and writes *status_out (if non-NULL). */
 amg_model *amg_init(const amg_config *cfg, amg_status *status_out);
 
-/* Submit one step. Returns before the GPU finishes. */
+/* GPU execution seconds of the last amg_synchronize (all its steps). */
+amg_status amg_last_gpu_seconds(amg_model *m, double *out);/* Submit one step. Returns before the GPU finishes. */
 amg_status amg_execute(amg_model *m, const amg_step *step);
 
 /* Wait for the in-flight step and expose its logits. */

@@ -78,6 +78,7 @@ int main() {
       "amg_gemv_q8_0", "amg_gemv_q4_k", "amg_gemv_q6_k",
       "amg_rmsnorm_f32", "amg_rope_neox_f32", "amg_swiglu_f32",
       "amg_add_f32", "amg_rmsnorm_multi_f32", "amg_attn_gqa_simple_f32",
+      "amg_kv_write_f32",
   };
   for (const char *k : kernels) CHECK(ctx.kernel_load(k, &err));
 
@@ -145,7 +146,7 @@ int main() {
     const uint64_t yb = ctx.buffer_create(rows * 4, nullptr, &err);
     uint32_t ku = uint32_t(k), ru = uint32_t(rows);
     CHECK(run(kname, {wb, xb, yb},
-              {{&ku, 4}, {&ru, 4}}, (rows + 31) / 32 * 32, 32));
+              {{&ku, 4}, {&ru, 4}}, uint64_t(rows) * 32, 32));
     std::memcpy(got.data(), ctx.buffer_contents(yb), rows * 4);
     close_enough(got.data(), ref.data(), rows, 1e-4, kname);
     ctx.buffer_release(wb);

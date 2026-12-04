@@ -69,6 +69,9 @@ bool ForwardLayout::build(const ModelHyperparams &hp, const ModelPlan &plan,
   up = slot(ffn);
   act = slot(ffn);
   logits = slot(vocab);
+  /* P2 attention scratch: scores [nq * max_ctx] + denom [nq] */
+  scores = slot(uint64_t(hp.head_count) * max_ctx);
+  denom = slot(nq);
   act_bytes = align16(off);
 
   kv_row = nkvq * f;
@@ -81,7 +84,8 @@ bool ForwardLayout::build(const ModelHyperparams &hp, const ModelPlan &plan,
 bool forward_once(const ModelGraph &g, const ModelHyperparams &hp,
                   MetalContext &ctx, uint8_t *arena, uint64_t arena_id,
                   const ForwardLayout &L, uint32_t token, uint32_t pos,
-                  std::string *err, std::vector<std::vector<float>> *snap) {
+                  std::string *err, std::vector<std::vector<float>> *snap,
+                  ForwardQueue *queue, double *gpu_seconds) {
   const auto fail = [&](const std::string &m) {
     if (err) *err = m;
     return false;
@@ -91,57 +95,21 @@ bool forward_once(const ModelGraph &g, const ModelHyperparams &hp,
   const uint64_t A = L.act_base;
   const uint64_t W = L.weights_base;
   const uint64_t aid = arena_id;
-  const std::vector<uint64_t> zero_off;
 
-  auto run = [&](const char *name, const std::vector<uint64_t> &bufs,
-                 const std::vector<uint64_t> &offs,
-                 const std::vector<std::pair<const void *, uint64_t>> &args,
-                 uint64_t grid, uint32_t group) -> bool {
-    return ctx.kernel_run_1d(name, bufs, offs, args, grid, group, err);
-  };
+  /* P2: the whole token step is encoded onto one command buffer and
+   * committed once (dispatches on one encoder run in order). Scalar args
+   * live in the dispatch itself, copied at encode time. The queue is
+   * cached across tokens; only pos/n_pos scalars are patched per token. */
+  amg::ForwardQueue fq;
+  amg::ForwardQueue *Q = queue ? queue : &fq;
+  if (!Q->built) {
+    Q->reset();
+  }
+  std::vector<amg::KernelDispatch> &q = Q->q;
+  auto &patches = Q->patches;
 
-  /* Weighted RMSNorm (single vector, weight length == n). */
-  auto rmsnorm = [&](const TensorRef *w, uint64_t xin, uint64_t yout) -> bool {
-    const uint32_t n = hp.embedding_length;
-    const uint32_t one = 1;
-    const float eps = float(hp.rms_eps);
-    return run("amg_rmsnorm_multi_f32", {aid, aid, aid},
-               {A + xin, W + w->arena_offset, A + yout},
-               {{&n, 4}, {&one, 4}, {&eps, 4}, {&n, 4}}, kGroup, kGroup);
-  };
-
-  /* Qwen3 QK-norm: PER-HEAD RMSNorm over head_dim (llama.cpp reshapes Q to
-   * {hd, n_head, n_tok} and ggml rms_norm sums over ne[0] == hd), with the
-   * [hd] weight shared across heads. */
-  auto rmsnorm_qk = [&](const TensorRef *w, uint64_t buf, uint32_t n_heads)
-      -> bool {
-    const float eps = float(hp.rms_eps);
-    const uint32_t hd32 = hp.head_dim();
-    return run("amg_rmsnorm_multi_f32", {aid, aid, aid},
-               {A + buf, W + w->arena_offset, A + buf},
-               {{&hd32, 4}, {&n_heads, 4}, {&eps, 4}, {&hd32, 4}},
-               uint64_t(n_heads) * kGroup, kGroup);
-  };
-
-  /* Quantized GEMV: y[rows] = W(rows x k) * x(k). */
-  auto gemv = [&](const TensorRef *w, uint64_t xin, uint64_t yout) -> bool {
-    const uint32_t k = uint32_t(w->dims[0]);
-    const uint32_t rows = uint32_t(w->dims[1]);
-    const char *kname;
-    switch (w->ggml_type) {
-      case 8: kname = "amg_gemv_q8_0"; break;
-      case 12: kname = "amg_gemv_q4_k"; break;
-      case 14: kname = "amg_gemv_q6_k"; break;
-      default:
-        return fail("unsupported gemv weight type " +
-                    std::to_string(w->ggml_type) + " for " + w->name);
-    }
-    return run(kname, {aid, aid, aid},
-               {W + w->arena_offset, A + xin, A + yout},
-               {{&k, 4}, {&rows, 4}}, (rows + 31) / 32 * 32, 32);
-  };
-
-  /* Embedding lookup (CPU v0: one row dequantized from the arena copy). */
+  /* Embedding lookup (CPU v0): runs EVERY token -- must stay outside the
+   * build-once block below. */
   const TensorRef *embd = g.find("token_embd.weight");
   if (!embd) return fail("missing token_embd.weight");
   {
@@ -164,6 +132,73 @@ bool forward_once(const ModelGraph &g, const ModelHyperparams &hp,
     dbg("gpu x", arena, A + L.x, k);
   }
 
+  /* ---- build (once) / patch (every token) the dispatch queue ----
+   * The queue is position-independent except for scalars recorded in
+   * `patches`. Snap (debug) mode flushes per layer, so it rebuilds each
+   * call; the fast path builds once and patches 4-8 bytes per note. */
+  if (!Q->built) {
+    q.reserve(size_t(hp.block_count) * 16 + 8);
+
+    auto push = [&](const char *name, std::vector<uint64_t> bufs,
+                    std::vector<uint64_t> offs,
+                    std::vector<std::vector<uint8_t>> args, uint64_t grid,
+                    uint32_t group) {
+      q.push_back(amg::KernelDispatch{name, std::move(bufs), std::move(offs),
+                                      std::move(args), grid, group});
+    };
+    auto bytes = [](const void *p, size_t n) {
+      const uint8_t *b = static_cast<const uint8_t *>(p);
+      return std::vector<uint8_t>(b, b + n);
+    };
+    /* Record which arg bytes hold pos/n_pos so later tokens patch them. */
+    auto note = [&](uint8_t kind, uint32_t arg_index) {
+      patches.push_back({uint32_t(q.size() - 1), arg_index, kind});
+    };
+
+  /* Weighted RMSNorm (single vector, weight length == n). */
+  auto rmsnorm = [&](const TensorRef *w, uint64_t xin, uint64_t yout) {
+    const uint32_t n = hp.embedding_length;
+    const uint32_t one = 1;
+    const float eps = float(hp.rms_eps);
+    push("amg_rmsnorm_multi_f32", {aid, aid, aid},
+         {A + xin, W + w->arena_offset, A + yout},
+         {bytes(&n, 4), bytes(&one, 4), bytes(&eps, 4), bytes(&n, 4)}, 128,
+         128);
+  };
+
+  /* Qwen3 QK-norm: PER-HEAD RMSNorm over head_dim, shared [hd] weight. */
+  auto rmsnorm_qk = [&](const TensorRef *w, uint64_t buf, uint32_t n_heads) {
+    const float eps = float(hp.rms_eps);
+    const uint32_t hd32 = hp.head_dim();
+    push("amg_rmsnorm_multi_f32", {aid, aid, aid},
+         {A + buf, W + w->arena_offset, A + buf},
+         {bytes(&hd32, 4), bytes(&n_heads, 4), bytes(&eps, 4), bytes(&hd32, 4)},
+         uint64_t(n_heads) * 128, 128);
+  };
+
+  /* Quantized GEMV: y[rows] = W(rows x k) * x(k). */
+  auto gemv = [&](const TensorRef *w, uint64_t xin, uint64_t yout) -> bool {
+    const uint32_t k = uint32_t(w->dims[0]);
+    const uint32_t rows = uint32_t(w->dims[1]);
+    const char *kname;
+    switch (w->ggml_type) {
+      case 8: kname = "amg_gemv_q8_0"; break;
+      case 12: kname = "amg_gemv_q4_k"; break;
+      case 14: kname = "amg_gemv_q6_k"; break;
+      default:
+        return fail("unsupported gemv weight type " +
+                    std::to_string(w->ggml_type) + " for " + w->name);
+    }
+    push(kname, {aid, aid, aid},
+         {W + w->arena_offset, A + xin, A + yout},
+         {bytes(&k, 4), bytes(&rows, 4)}, uint64_t(rows) * 32, 32);
+    return true;
+  };
+
+  /* ---- build (once) / patch (every token) the dispatch queue ----
+   * The queue is position-independent except for scalars recorded in
+   * `patches`. Snap (debug) mode flushes per layer, so it rebuilds each
+   * call; the fast path builds once and patches 4-8 bytes per note. */
   const uint32_t nq = hp.head_count;
   const uint32_t nkv = hp.head_count_kv;
   const uint32_t hd = hp.head_dim();
@@ -175,6 +210,7 @@ bool forward_once(const ModelGraph &g, const ModelHyperparams &hp,
   const float scale = 1.0f / std::sqrt(float(hd));
   const float posf = float(pos);
   const float theta = float(hp.rope_freq_base ? hp.rope_freq_base : 1000000.0);
+  const uint32_t kv_row_floats = nkv * hd;
 
   for (uint32_t l = 0; l < hp.block_count; ++l) {
     const TensorRef *attn_norm = g.find("blk." + std::to_string(l) + ".attn_norm.weight");
@@ -194,62 +230,68 @@ bool forward_once(const ModelGraph &g, const ModelHyperparams &hp,
     }
 
     /* attention block */
-    if (!rmsnorm(attn_norm, L.x, L.h)) return false;
-    if (l == 0) dbg("gpu h", arena, A + L.h, hp.embedding_length);
+    rmsnorm(attn_norm, L.x, L.h);
     if (!gemv(attn_q, L.h, L.q)) return false;
     if (!gemv(attn_k, L.h, L.k)) return false;
     if (!gemv(attn_v, L.h, L.v)) return false;
-    if (l == 0) dbg("gpu q", arena, A + L.q, hp.head_count * hd);
 
-    if (!rmsnorm_qk(attn_q_norm, L.q, nq)) return false;
-    if (!rmsnorm_qk(attn_k_norm, L.k, nkv)) return false;
-    if (l == 0) dbg("gpu qkn", arena, A + L.q, hp.head_count * hd);
+    rmsnorm_qk(attn_q_norm, L.q, nq);
+    rmsnorm_qk(attn_k_norm, L.k, nkv);
 
-    if (!run("amg_rope_neox_f32", {aid}, {A + L.q},
-             {{rope_q, 8}, {&posf, 4}, {&theta, 4}}, uint64_t(nq) * (hd / 2), 64)) {
-      return false;
-    }
-    if (!run("amg_rope_neox_f32", {aid}, {A + L.k},
-             {{rope_k, 8}, {&posf, 4}, {&theta, 4}}, uint64_t(nkv) * (hd / 2), 64)) {
-      return false;
-    }
+    push("amg_rope_neox_f32", {aid}, {A + L.q},
+         {bytes(rope_q, 8), bytes(&posf, 4), bytes(&theta, 4)},
+         uint64_t(nq) * (hd / 2), 64);
+    note(ForwardQueue::kPosF32, 1);
+    push("amg_rope_neox_f32", {aid}, {A + L.k},
+         {bytes(rope_k, 8), bytes(&posf, 4), bytes(&theta, 4)},
+         uint64_t(nkv) * (hd / 2), 64);
+    note(ForwardQueue::kPosF32, 1);
 
-    /* KV write (CPU memcpy v0; kernels complete synchronously) */
-    const uint64_t row = L.kv_row;
-    std::memcpy(arena + L.kv_k(l) + uint64_t(pos) * row, arena + A + L.k, size_t(row));
-    std::memcpy(arena + L.kv_v(l) + uint64_t(pos) * row, arena + A + L.v, size_t(row));
+    /* KV write, on-GPU (P2: no CPU work inside the step) */
+    push("amg_kv_write_f32", {aid, aid, aid, aid},
+         {A + L.k, A + L.v, L.kv_k(l), L.kv_v(l)},
+         {bytes(&kv_row_floats, 4), bytes(&pos, 4)}, kv_row_floats, 64);
+    note(ForwardQueue::kPosU32, 1);
 
-    if (!run("amg_attn_gqa_simple_f32", {aid, aid, aid, aid},
-             {A + L.q, L.kv_k(l), L.kv_v(l), A + L.attn},
-             {{headcfg, 8}, {dims, 8}, {&scale, 4}}, (nq + 31) / 32 * 32, 32)) {
-      return false;
-    }
-    if (l == 0) dbg("gpu attn", arena, A + L.attn, hp.head_count * hd);
+    push("amg_attn_scores_f32", {aid, aid, aid},
+         {A + L.q, L.kv_k(l), A + L.scores},
+         {bytes(headcfg, 8), bytes(dims, 8), bytes(&scale, 4)},
+         uint64_t(nq) * n_pos, 32);
+    note(ForwardQueue::kNposPairU32, 1); /* dims is arg 1 */
+    patches.push_back({uint32_t(q.size() - 1), nq, ForwardQueue::kGridNpos});
+    const uint32_t smdims[2] = {nq, n_pos};
+    push("amg_attn_softmax_f32", {aid, aid},
+         {A + L.scores, A + L.denom}, {bytes(smdims, 8)},
+         uint64_t(nq) * 32, 32);
+    note(ForwardQueue::kNposPairU32, 0); /* smdims is arg 0 */
+    push("amg_attn_av_f32", {aid, aid, aid, aid},
+         {A + L.scores, L.kv_v(l), A + L.denom, A + L.attn},
+         {bytes(headcfg, 8), bytes(dims, 8)},
+         uint64_t(nq) * hd, 32);
+    note(ForwardQueue::kNposPairU32, 1); /* dims is arg 1 */
     if (!gemv(attn_o, L.attn, L.o)) return false;
-    if (l == 0) dbg("gpu o", arena, A + L.o, hp.embedding_length);
 
     const uint32_t hidden = hp.embedding_length;
-    if (!run("amg_add_f32", {aid, aid, aid}, {A + L.x, A + L.o, A + L.x},
-             {{&hidden, 4}}, (hidden + 31) / 32 * 32, 32)) {
-      return false;
-    }
+    push("amg_add_f32", {aid, aid, aid}, {A + L.x, A + L.o, A + L.x},
+         {bytes(&hidden, 4)}, (hidden + 31) / 32 * 32, 32);
 
     /* FFN block */
-    if (!rmsnorm(ffn_norm, L.x, L.h)) return false;
+    rmsnorm(ffn_norm, L.x, L.h);
     if (!gemv(ffn_gate, L.h, L.gate)) return false;
     if (!gemv(ffn_up, L.h, L.up)) return false;
     const uint32_t ffn = hp.feed_forward_length;
-    if (!run("amg_swiglu_f32", {aid, aid, aid},
-             {A + L.gate, A + L.up, A + L.act}, {{&ffn, 4}}, (ffn + 63) / 64 * 64, 64)) {
-      return false;
-    }
+    push("amg_swiglu_f32", {aid, aid, aid},
+         {A + L.gate, A + L.up, A + L.act}, {bytes(&ffn, 4)},
+         (ffn + 63) / 64 * 64, 64);
     if (!gemv(ffn_down, L.act, L.o)) return false;
-    if (!run("amg_add_f32", {aid, aid, aid}, {A + L.x, A + L.o, A + L.x},
-             {{&hidden, 4}}, (hidden + 31) / 32 * 32, 32)) {
-      return false;
-    }
+    push("amg_add_f32", {aid, aid, aid}, {A + L.x, A + L.o, A + L.x},
+         {bytes(&hidden, 4)}, (hidden + 31) / 32 * 32, 32);
 
     if (snap) {
+      /* Snapshots need per-step completion; fall back to batched-with-sync
+       * by flushing the queue here (fwdcmp debug mode only). */
+      if (!ctx.kernel_run_batch(q, err)) return false;
+      q.clear();
       snap->emplace_back(reinterpret_cast<const float *>(arena + A + L.x),
                          reinterpret_cast<const float *>(arena + A + L.x) + hp.embedding_length);
     }
@@ -259,9 +301,44 @@ bool forward_once(const ModelGraph &g, const ModelHyperparams &hp,
   const TensorRef *out_norm = g.find("output_norm.weight");
   const TensorRef *out_head = g.find("output.weight");
   if (!out_norm || !out_head) return fail("missing final tensors");
-  if (!rmsnorm(out_norm, L.x, L.norm)) return false;
+  rmsnorm(out_norm, L.x, L.norm);
   if (!gemv(out_head, L.norm, L.logits)) return false;
-  return true;
+
+  Q->built = !snap;
+  } /* queue build */
+
+  if (Q->built) {
+    const uint32_t n_pos_now = pos + 1;
+    const float pos_now = float(pos);
+    for (const auto &p : patches) {
+      if (p.kind == ForwardQueue::kGridNpos) continue;
+      auto &arg = q[p.dispatch].args[p.arg];
+      switch (p.kind) {
+        case ForwardQueue::kPosF32:
+          std::memcpy(arg.data(), &pos_now, 4);
+          break;
+        case ForwardQueue::kPosU32:
+          std::memcpy(arg.data(), &pos, 4);
+          break;
+        case ForwardQueue::kNposU32:
+          std::memcpy(arg.data(), &n_pos_now, 4);
+          break;
+        case ForwardQueue::kNposPairU32:
+          std::memcpy(arg.data() + 4, &n_pos_now, 4); /* uint2.y */
+          break;
+        default:
+          break;
+      }
+    }
+    /* Grid sizes that grow with n_pos. */
+    for (const auto &p : patches) {
+      if (p.kind == ForwardQueue::kGridNpos) {
+        q[p.dispatch].grid = uint64_t(p.arg) * n_pos_now;
+      }
+    }
+  }
+
+  return ctx.kernel_run_batch(q, err, gpu_seconds);
 }
 
 int32_t greedy_argmax(const uint8_t *arena, const ForwardLayout &L,

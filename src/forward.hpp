@@ -26,6 +26,7 @@ struct ForwardLayout {
   /* Activation slots (act_base-relative, bytes). */
   uint64_t x = 0, h = 0, q = 0, k = 0, v = 0, attn = 0, o = 0, norm = 0;
   uint64_t gate = 0, up = 0, act = 0, logits = 0;
+  uint64_t scores = 0, denom = 0; /* P2 attention scratch */
   uint64_t act_bytes = 0;
 
   /* KV cache geometry (kv_base-relative). */
@@ -43,6 +44,34 @@ struct ForwardLayout {
   bool build(const ModelHyperparams &hp, const ModelPlan &plan, uint32_t max_ctx);
 };
 
+/* Pre-built dispatch queue for one decode step. The queue is identical
+ * every token except position-dependent scalars (rope pos, kv-write pos,
+ * attention n_pos), which are patched in place before each submit. This
+ * is the stepping stone to P4's fully pre-encoded ICB. */
+struct ForwardQueue {
+  enum PatchKind : uint8_t {
+    kPosF32,
+    kPosU32,
+    kNposU32,
+    kNposPairU32,
+    kGridNpos /* grid = mult * n_pos */
+  };
+  struct Patch {
+    uint32_t dispatch;
+    uint32_t arg; /* arg index, or multiplier for kGridNpos */
+    uint8_t kind;
+  };
+  std::vector<KernelDispatch> q;
+  std::vector<Patch> patches;
+  bool built = false;
+
+  void reset() {
+    q.clear();
+    patches.clear();
+    built = false;
+  }
+};
+
 /* Run one token at position pos through the model. KV entries for
  * positions 0..pos must already be written (this call writes pos). Logits
  * land in the arena at act_base + layout.logits. If snap is non-null,
@@ -51,7 +80,8 @@ bool forward_once(const ModelGraph &g, const ModelHyperparams &hp,
                   MetalContext &ctx, uint8_t *arena, uint64_t arena_id,
                   const ForwardLayout &layout, uint32_t token, uint32_t pos,
                   std::string *err,
-                  std::vector<std::vector<float>> *snap = nullptr);
+                  std::vector<std::vector<float>> *snap = nullptr,
+                  ForwardQueue *queue = nullptr, double *gpu_seconds = nullptr);
 
 /* Full CPU mirror of the forward pass (same arena weights, exact reference
  * math). Used by `amg fwdcmp` to bisect GPU/CPU divergence layer by layer. */

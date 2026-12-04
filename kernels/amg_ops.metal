@@ -130,14 +130,20 @@ kernel void amg_dequant_q6_k(const device uint8_t *blocks [[buffer(0)]],
     }
 }
 
-/* ---- gemv (M=1): one thread per output row --------------------------- */
+/* ---- gemv (M=1): one simdgroup (32 lanes) per output row, P2 -----------
+ * Each lane dequants an interleaved slice of the row and the group
+ * reduces with simd_sum. Lane l owns element l of each 32/64-element
+ * unit, so 32 lanes read 32 consecutive bytes of quant data and 32
+ * consecutive floats of x per step -- coalesced on both streams. */
 
 kernel void amg_gemv_q8_0(const device uint8_t *w [[buffer(0)]],
-                           const device float *x [[buffer(1)]],
-                           device float *y [[buffer(2)]],
-                           constant uint32_t &k [[buffer(3)]],
-                           constant uint32_t &n_rows [[buffer(4)]],
-                           uint row [[thread_position_in_grid]]) {
+                          const device float *x [[buffer(1)]],
+                          device float *y [[buffer(2)]],
+                          constant uint32_t &k [[buffer(3)]],
+                          constant uint32_t &n_rows [[buffer(4)]],
+                          uint gid [[thread_position_in_grid]],
+                          uint lsid [[thread_index_in_simdgroup]]) {
+    const uint row = gid / 32;
     if (row >= n_rows) return;
     const uint nblk = k / 32;
     const device uint8_t *b = w + (size_t)row * nblk * 34;
@@ -146,10 +152,10 @@ kernel void amg_gemv_q8_0(const device uint8_t *w [[buffer(0)]],
         const device uint8_t *pb = b + (size_t)blk * 34;
         const float d = h2f(pb);
         const device int8_t *qs = (const device int8_t *)(pb + 2);
-        const device float *xb = x + (size_t)blk * 32;
-        for (uint l = 0; l < 32; ++l) acc += float(qs[l]) * d * xb[l];
+        acc += float(qs[lsid]) * d * x[blk * 32 + lsid];
     }
-    y[row] = acc;
+    const float total = simd_sum(acc);
+    if (lsid == 0) y[row] = total;
 }
 
 kernel void amg_gemv_q4_k(const device uint8_t *w [[buffer(0)]],
@@ -157,7 +163,9 @@ kernel void amg_gemv_q4_k(const device uint8_t *w [[buffer(0)]],
                           device float *y [[buffer(2)]],
                           constant uint32_t &k [[buffer(3)]],
                           constant uint32_t &n_rows [[buffer(4)]],
-                          uint row [[thread_position_in_grid]]) {
+                          uint gid [[thread_position_in_grid]],
+                          uint lsid [[thread_index_in_simdgroup]]) {
+    const uint row = gid / 32;
     if (row >= n_rows) return;
     const uint nblk = k / 256;
     const device uint8_t *b = w + (size_t)row * nblk * 144;
@@ -176,15 +184,15 @@ kernel void amg_gemv_q4_k(const device uint8_t *w [[buffer(0)]],
             get_scale_min_k4(is + 1, sc, s1, m1);
             const float d1 = d * s0, mm1 = mn * m0;
             const float d2 = d * s1, mm2 = mn * m1;
-            for (uint l = 0; l < 32; ++l)
-                acc += (d1 * float(q[l] & 0xF) - mm1) * xb[g * 64 + l];
-            for (uint l = 0; l < 32; ++l)
-                acc += (d2 * float(q[l] >> 4) - mm2) * xb[g * 64 + 32 + l];
-            q += 32;
+            const uint qb = g * 32 + lsid; /* one byte per lane: lo+hi elems */
+            const uint xb0 = g * 64 + lsid;
+            acc += (d1 * float(q[qb] & 0xF) - mm1) * xb[xb0];
+            acc += (d2 * float(q[qb] >> 4) - mm2) * xb[xb0 + 32];
             is += 2;
         }
     }
-    y[row] = acc;
+    const float total = simd_sum(acc);
+    if (lsid == 0) y[row] = total;
 }
 
 kernel void amg_gemv_q6_k(const device uint8_t *w [[buffer(0)]],
@@ -192,7 +200,9 @@ kernel void amg_gemv_q6_k(const device uint8_t *w [[buffer(0)]],
                           device float *y [[buffer(2)]],
                           constant uint32_t &k [[buffer(3)]],
                           constant uint32_t &n_rows [[buffer(4)]],
-                          uint row [[thread_position_in_grid]]) {
+                          uint gid [[thread_position_in_grid]],
+                          uint lsid [[thread_index_in_simdgroup]]) {
+    const uint row = gid / 32;
     if (row >= n_rows) return;
     const uint nblk = k / 256;
     const device uint8_t *b = w + (size_t)row * nblk * 210;
@@ -204,24 +214,23 @@ kernel void amg_gemv_q6_k(const device uint8_t *w [[buffer(0)]],
         const device uint8_t *qh = pb + 128;
         const device int8_t *sc = (const device int8_t *)(pb + 192);
         const device float *xb = x + (size_t)blk * 256;
+        const uint is = lsid / 16;
         for (uint n = 0; n < 256; n += 128) {
-            for (uint l = 0; l < 32; ++l) {
-                const uint is = l / 16;
-                const int q1 = int(ql[l] & 0xF) | (((qh[l] >> 0) & 3) << 4);
-                const int q2 = int(ql[l + 32] & 0xF) | (((qh[l] >> 2) & 3) << 4);
-                const int q3 = int(ql[l] >> 4) | (((qh[l] >> 4) & 3) << 4);
-                const int q4 = int(ql[l + 32] >> 4) | (((qh[l] >> 6) & 3) << 4);
-                acc += d * float(sc[is + 0]) * float(q1 - 32) * xb[n + l];
-                acc += d * float(sc[is + 2]) * float(q2 - 32) * xb[n + l + 32];
-                acc += d * float(sc[is + 4]) * float(q3 - 32) * xb[n + l + 64];
-                acc += d * float(sc[is + 6]) * float(q4 - 32) * xb[n + l + 96];
-            }
+            const int q1 = int(ql[lsid] & 0xF) | (((qh[lsid] >> 0) & 3) << 4);
+            const int q2 = int(ql[lsid + 32] & 0xF) | (((qh[lsid] >> 2) & 3) << 4);
+            const int q3 = int(ql[lsid] >> 4) | (((qh[lsid] >> 4) & 3) << 4);
+            const int q4 = int(ql[lsid + 32] >> 4) | (((qh[lsid] >> 6) & 3) << 4);
+            acc += d * float(sc[is + 0]) * float(q1 - 32) * xb[n + lsid];
+            acc += d * float(sc[is + 2]) * float(q2 - 32) * xb[n + lsid + 32];
+            acc += d * float(sc[is + 4]) * float(q3 - 32) * xb[n + lsid + 64];
+            acc += d * float(sc[is + 6]) * float(q4 - 32) * xb[n + lsid + 96];
             ql += 64;
             qh += 32;
             sc += 8;
         }
     }
-    y[row] = acc;
+    const float total = simd_sum(acc);
+    if (lsid == 0) y[row] = total;
 }
 
 /* ---- rmsnorm (one threadgroup per vector) ----------------------------- */
@@ -289,7 +298,99 @@ kernel void amg_swiglu_f32(const device float *g [[buffer(0)]],
     }
 }
 
-/* ---- P1.4: residual add, batched rmsnorm, GQA attention ---------------- */
+/* ---- P2 decode attention: scores -> softmax -> weighted-V ---------------
+ * The v0 kernel ran one thread per q-head with serial two-pass walks --
+ * 32 threads total, GPU nearly idle. This split parallelizes each phase:
+ * scores: one thread per (head, position) -- nq*npos threads.
+ * softmax: one simdgroup per head, in-place exp + denom.
+ * AV: one thread per (head, out-dim) -- nq*hd threads; strided V reads
+ * but the layer's V slice is cache-resident at decode depths. */
+
+kernel void amg_attn_scores_f32(const device float *q [[buffer(0)]],
+                                const device float *kc [[buffer(1)]],
+                                device float *scores [[buffer(2)]],
+                                constant uint2 &headcfg [[buffer(3)]],  /* nq, nkv */
+                                constant uint2 &dims [[buffer(4)]],    /* hd, n_pos */
+                                constant float &scale [[buffer(5)]],
+                                uint t [[thread_position_in_grid]]) {
+    const uint nq = headcfg.x, nkv = headcfg.y;
+    const uint hd = dims.x, npos = dims.y;
+    const uint h = t / npos;
+    if (h >= nq) return;
+    const uint j = t % npos;
+    const uint kvh = h * nkv / nq;
+    const device float *qh = q + (size_t)h * hd;
+    const device float *kj = kc + (size_t)j * nkv * hd + kvh * hd;
+    float dot = 0.0f;
+    for (uint i = 0; i < hd; ++i) dot += qh[i] * kj[i];
+    scores[(size_t)h * npos + j] = dot * scale;
+}
+
+kernel void amg_attn_softmax_f32(device float *scores [[buffer(0)]],
+                                 device float *denom [[buffer(1)]],
+                                 constant uint2 &dims [[buffer(2)]], /* nq, n_pos */
+                                 uint gid [[thread_position_in_grid]],
+                                 uint lsid [[thread_index_in_simdgroup]]) {
+    const uint nq = dims.x, npos = dims.y;
+    const uint h = gid / 32;
+    if (h >= nq) return;
+    if (lsid >= 32) return;
+    device float *s = scores + (size_t)h * npos;
+    /* strided local max */
+    float m = -1e30f;
+    for (uint j = lsid; j < npos; j += 32) {
+        if (s[j] > m) m = s[j];
+    }
+    m = simd_max(m);
+    /* exp weights + denom */
+    float acc = 0.0f;
+    for (uint j = lsid; j < npos; j += 32) {
+        const float e = exp(s[j] - m);
+        s[j] = e;
+        acc += e;
+    }
+    const float total = simd_sum(acc);
+    if (lsid == 0) denom[h] = total;
+}
+
+kernel void amg_attn_av_f32(const device float *w [[buffer(0)]],
+                            const device float *vc [[buffer(1)]],
+                            const device float *denom [[buffer(2)]],
+                            device float *out [[buffer(3)]],
+                            constant uint2 &headcfg [[buffer(4)]],  /* nq, nkv */
+                            constant uint2 &dims [[buffer(5)]],    /* hd, n_pos */
+                            uint t [[thread_position_in_grid]]) {
+    const uint nq = headcfg.x, nkv = headcfg.y;
+    const uint hd = dims.x, npos = dims.y;
+    const uint h = t / hd;
+    if (h >= nq) return;
+    const uint i = t % hd;
+    const uint kvh = h * nkv / nq;
+    const device float *wq = w + (size_t)h * npos;
+    const device float *vj = vc + (size_t)kvh * hd + i;
+    const uint row = nkv * hd;
+    float acc = 0.0f;
+    for (uint j = 0; j < npos; ++j) {
+        acc += wq[j] * vj[(size_t)j * row];
+    }
+    out[(size_t)h * hd + i] = acc / denom[h];
+}
+
+/* ---- kv write (P2: keeps the whole step on-GPU) ----------------------- */
+
+kernel void amg_kv_write_f32(const device float *k [[buffer(0)]],
+                             const device float *v [[buffer(1)]],
+                             device float *kc [[buffer(2)]],
+                             device float *vc [[buffer(3)]],
+                             constant uint32_t &row_floats [[buffer(4)]],
+                             constant uint32_t &pos [[buffer(5)]],
+                             uint t [[thread_position_in_grid]]) {
+    if (t >= row_floats) return;
+    kc[(size_t)pos * row_floats + t] = k[t];
+    vc[(size_t)pos * row_floats + t] = v[t];
+}
+
+/* ---- residual add, batched rmsnorm, GQA attention --------------------- */
 
 kernel void amg_add_f32(const device float *a [[buffer(0)]],
                         const device float *b [[buffer(1)]],

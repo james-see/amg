@@ -22,11 +22,9 @@
 #include "model.hpp"
 #include "model_plan.hpp"
 
-#ifndef AMG_MAYBE_UNUSED
-#define AMG_MAYBE_UNUSED __attribute__((unused))
-#endif
-
 #include <chrono>
+#include <cstring>
+#include <new>
 
 struct amg_model {
   std::string path;
@@ -43,6 +41,9 @@ struct amg_model {
   amg_step_kind pending_kind = AMG_STEP_DECODE;
   std::vector<int32_t> pending_tokens;
   uint32_t pending_pos = 0;
+  /* P2: the built-once, patch-per-token dispatch queue */
+  amg::ForwardQueue queue;
+  double last_gpu_seconds = 0.0;
 };
 
 const char *amg_status_string(amg_status s) {
@@ -216,7 +217,8 @@ amg_model *amg_init(const amg_config *cfg, amg_status *status_out) {
   /* Load + compile every pipeline the forward pass needs, up front. */
   static const char *kForwardKernels[] = {
       "amg_rmsnorm_multi_f32", "amg_rope_neox_f32", "amg_attn_gqa_simple_f32",
-      "amg_add_f32",           "amg_swiglu_f32",
+      "amg_add_f32",           "amg_swiglu_f32",    "amg_kv_write_f32",
+      "amg_attn_scores_f32",    "amg_attn_softmax_f32", "amg_attn_av_f32",
       "amg_gemv_q8_0",         "amg_gemv_q4_k",     "amg_gemv_q6_k",
       "amg_dequant_q8_0",      "amg_dequant_q4_k",  "amg_dequant_q6_k",
   };
@@ -292,13 +294,16 @@ amg_status amg_synchronize(amg_model *m, amg_result *out) {
   uint8_t *arena = static_cast<uint8_t *>(m->metal->arena_ptr());
   const uint64_t arena_id = m->metal->arena_buffer_id();
   std::string err;
+  m->last_gpu_seconds = 0.0;
   for (uint32_t i = 0; i < m->pending_tokens.size(); ++i) {
+    double step_gpu = 0.0;
     if (!amg::forward_once(m->graph, m->hp, *m->metal, arena, arena_id, m->fwd,
                            uint32_t(m->pending_tokens[i]), m->pending_pos + i,
-                           &err)) {
+                           &err, nullptr, &m->queue, &step_gpu)) {
       std::fprintf(stderr, "amg: forward: %s\n", err.c_str());
       return AMG_ERR_METAL;
     }
+    m->last_gpu_seconds += step_gpu;
   }
   m->pending = false;
   if (out) {
@@ -310,6 +315,13 @@ amg_status amg_synchronize(amg_model *m, amg_result *out) {
 }
 
 void amg_free(amg_model *m) { delete m; }
+
+/* GPU execution time of the last amg_synchronize (all its steps). */
+amg_status amg_last_gpu_seconds(amg_model *m, double *out) {
+  if (!m || !out) return AMG_ERR_INVALID_ARG;
+  *out = m->last_gpu_seconds;
+  return AMG_OK;
+}
 
 amg_status amg_model_get_info(amg_model *m, amg_model_info *out) {
   if (!m || !out) return AMG_ERR_INVALID_ARG;

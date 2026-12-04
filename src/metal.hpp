@@ -34,6 +34,17 @@ struct ArenaRegionSpec {
   uint64_t bytes;
 };
 
+/* One queued compute dispatch. Arg bytes are copied in at build time,
+ * so the queue can outlive the caller's locals. */
+struct KernelDispatch {
+  std::string name;
+  std::vector<uint64_t> buffers;
+  std::vector<uint64_t> offsets;
+  std::vector<std::vector<uint8_t>> args; /* copied inline bytes */
+  uint64_t grid = 1;
+  uint32_t group = 32;
+};
+
 class MetalContext {
  public:
   MetalContext();
@@ -82,6 +93,13 @@ class MetalContext {
                       const std::vector<uint64_t> &offsets,
                       const std::vector<std::pair<const void *, uint64_t>> &inline_args,
                       uint64_t grid, uint32_t group, std::string *error);
+
+  /* Batch: encode the whole list onto ONE command buffer in order and
+   * commit+wait once. P2's single-submit-per-step mechanism; dispatches
+   * on one compute encoder execute in order. gpu_seconds (optional)
+   * receives GPU execution time. */
+  bool kernel_run_batch(const std::vector<KernelDispatch> &dispatches,
+                        std::string *error, double *gpu_seconds = nullptr);
 
   /* Encode + execute the amg_selftest_fill kernel and verify 1M results.
    * ms_submit_to_wait (optional) receives the submit->wait duration. */
