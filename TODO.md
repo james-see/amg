@@ -7,47 +7,47 @@ the same work. Phase history and prior measurements: [`project-plan.md`](project
 
 ## P3.2 — close the 30B decode gap (in progress)
 
-Current: 68.6 tok/s / 14.0 ms per token. Target: 131.8 / 7.6 ms.
-Step shape: attention 4.6 ms, MoE 10.0 ms, ~1.7 GB active traffic
-(~7 ms at the 4B's 250 GB/s). The gap is small-kernel serialization
-(~866 dispatches/step at ~4–6 μs each) plus expert-gemv rates.
+Current honest number: **90.9 tok/s / 10.52 ms per token** (post top-k fix).
+Target: 131.8 / 7.6 ms. Step shape at that point: attention ~4.3 ms,
+MoE ~6.6 ms, ~1.7 GB active traffic (~7 ms at the 4B's 250 GB/s).
 
-Fusion program (attention, per layer 14 → 6 dispatches):
+Landed (correctness-gated, perf noted):
 
-1. ~~fused per-head qknorm + rope~~ — **landed** (`amg_qknorm_rope_f32`,
-   14.26 → 14.06 ms; small but free).
-2. **Flash-decode attention**: fuse scores/softmax/av into one
-   per-head kernel (128 threads/head, tiled online softmax over KV,
-   accumulate V into registers). Replaces 3 tiny dispatches + intermediate
-   scores/denom traffic. Biggest attention win (~1.5–2 ms/token).
-3. **qkv gemv fusion**: one kernel, three weight bases (q/k q4_k, v q6_k),
-   row-range branch is uniform per threadgroup. Replaces 3 dispatches.
-4. **Epilogue fusions**: o-gemm accumulates into x (kills one add);
-   MoE combine accumulates into x (kills the other add).
+1. ~~fused per-head qknorm + rope~~ — 14.26 → 14.06 ms (small but free).
+2. ~~flash-decode attention~~ — attention part 4.59 → 4.28 ms (the 3 fused
+   kernels were cheaper than estimated; dispatch-count math said 1.5–2 ms).
+3. ~~parallel router top-k~~ — **the big find**: the one-thread-serial top-k
+   cost ~80 µs/call = 3.8 ms/token (second-biggest cost in the step).
+   Selection on raw logits (softmax is monotonic; the full-128 sum cancels
+   in the renorm) → 6 µs/call → 68.6 → **90.9 tok/s**.
+4. ~~qkv fusion + o-acc + combine-acc~~ — landed + gated; **perf delta
+   pending** (see measurement incident below).
 
-Fusion program (MoE, per layer 6 → 5):
+Pending measurement (blocked on GPU recovery):
 
-5. Fold the router top-k into the gateup prologue is *not* possible
-   (needs all 128 logits) — keep `amg_gemv_f32` + `amg_moe_topk_f32`.
+- The 2026-12-05 measurement incident: two concurrent 30B processes
+  deadlocked the GPU; SIGKILLing them wedged it at 20–80× slowdown
+  (selftest canary 3.95 ms vs <0.5 healthy). Every number after that is
+  garbage — including an apparent "3.1 tok/s regression" that was the sick
+  GPU, not the code. **After reboot: `amg bench --selftest` first (canary),
+  then re-bench 4B + 30B for the real fusion numbers.**
+- `AMG_GATEUP_RPG` A/B (32- vs 64-thread gateup groups) — never completed;
+  the micro-bench for it also needs the rpg arg added to stay honest.
 
-Kernel-rate work:
+Kernel-rate work after that:
 
-6. **Expert gate/up gemv**: 155–209 GB/s in-queue (thermal-dependent
-   measurements). The shared-x 4-chain variant and the float4-dot variant
-   both measured ≈ neutral; next ideas: 4-row groups (more rows in flight
-   per group), or process 2 experts' rows per group to reuse x from
-   registers. Target ~230+ GB/s → ~1.5 ms/token.
-7. **Attention gemv rates** (~114 GB/s average): mostly small matrices
-   (k/v are 0.6/0.9 MB); the q/o gemvs (4.7 MB) should run near 200+ —
-   verify with the 48-deep batch harness, then decide whether k/v deserve
-   the qkv fusion (item 3) rather than tuning.
-8. **Router**: 1 MB F32 × 48 layers = 48 MB/token. Now a proper gemv
-   (~4 μs/layer). Fine.
+5. **Expert gate/up gemv**: 155–209 GB/s in-queue vs down's 279. Target
+   ~230+ → ~1.5 ms/token.
+6. **Attention gemv rates** (~114 GB/s average): verify q/o gemv rates with
+   the 48-deep harness; the k/v matrices may just want the qkv fusion's
+   batching (already landed, pending measurement).
+7. **rmsnorm-into-gemv fusion** (pre-pass scale + inline w-multiply):
+   ~6 µs × 2 norms × 48 layers ≈ 0.6 ms/token.
 
 Gates after each step: ctest, fwdcmp (4B + 30B), golden (4B 5/5; 30B 4/5 +
 the documented Moon tie), then a cool-machine `bench --decode`.
-Measurement discipline: back-to-back A/B only; warm up (first GPU touch of
-the arena ≈ 12 ms of page faults); never trust single-shot numbers.
+Measurement discipline: **one 30B process at a time; `amg bench --selftest`
+as the GPU canary before trusting anything; back-to-back A/B only.**
 
 Exit: **≥ 131.8 tok/s raw on 30B-A3B** (llama.cpp tg128 baseline), measured
 on a cool machine.
