@@ -64,6 +64,7 @@ struct ForwardQueue {
     kPosU32,
     kNposU32,
     kNposPairU32,
+    kNposQuadU32 /* uint4 cfg: n_pos at byte offset 12 (.w) */,
     kGridNpos /* grid = mult * n_pos */
   };
   struct Patch {

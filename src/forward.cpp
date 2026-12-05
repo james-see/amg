@@ -280,9 +280,25 @@ bool forward_once(const ModelGraph &g, const ModelHyperparams &hp,
     /* attention block */
     if (dbg_part != 2) {
     rmsnorm(attn_norm, L.x, L.h);
-    if (!gemv(attn_q, L.h, L.q)) return false;
-    if (!gemv(attn_k, L.h, L.k)) return false;
-    if (!gemv(attn_v, L.h, L.v)) return false;
+    /* P3.2: fused q/k/v projection gemv (one dispatch, shared x walk).
+     * Q4_K_M policy: q/k q4_k + v q6_k; anything else falls back. */
+    if (attn_q->ggml_type == 12 && attn_k->ggml_type == 12 &&
+        attn_v->ggml_type == 14) {
+      const uint32_t rows_q = uint32_t(attn_q->dims[1]);
+      const uint32_t rows_k = uint32_t(attn_k->dims[1]);
+      const uint32_t rows_v = uint32_t(attn_v->dims[1]);
+      const uint32_t qkv_k = uint32_t(attn_q->dims[0]);
+      push("amg_gemv_qkv", {aid, aid, aid, aid, aid, aid, aid},
+           {W + attn_q->arena_offset, W + attn_k->arena_offset,
+            W + attn_v->arena_offset, A + L.h, A + L.q, A + L.k, A + L.v},
+           {bytes(&qkv_k, 4), bytes(&rows_q, 4), bytes(&rows_k, 4),
+            bytes(&rows_v, 4)},
+           uint64_t((rows_q + rows_k + rows_v + 1) / 2) * 64, 64);
+    } else {
+      if (!gemv(attn_q, L.h, L.q)) return false;
+      if (!gemv(attn_k, L.h, L.k)) return false;
+      if (!gemv(attn_v, L.h, L.v)) return false;
+    }
 
     /* P3.2: fused per-head qk-norm + rope (was 2 norm + 2 rope dispatches).
      * NOTE: the kernel assumes hd == 128 (4 simdgroup partial sums). */
@@ -304,33 +320,35 @@ bool forward_once(const ModelGraph &g, const ModelHyperparams &hp,
          {bytes(&kv_row_floats, 4), bytes(&pos, 4)}, kv_row_floats, 64);
     note(ForwardQueue::kPosU32, 1);
 
-    push("amg_attn_scores_f32", {aid, aid, aid},
-         {A + L.q, L.kv_k(l), A + L.scores},
-         {bytes(headcfg, 8), bytes(dims, 8), bytes(&scale, 4)},
-         uint64_t(nq) * n_pos, 32);
-    note(ForwardQueue::kNposPairU32, 1); /* dims is arg 1 */
-    patches.push_back({uint32_t(q.size() - 1), nq, ForwardQueue::kGridNpos});
-    const uint32_t smdims[2] = {nq, n_pos};
-    push("amg_attn_softmax_f32", {aid, aid},
-         {A + L.scores, A + L.denom}, {bytes(smdims, 8)},
-         uint64_t(nq) * 32, 32);
-    note(ForwardQueue::kNposPairU32, 0); /* smdims is arg 0 */
-    push("amg_attn_av_f32", {aid, aid, aid, aid},
-         {A + L.scores, L.kv_v(l), A + L.denom, A + L.attn},
-         {bytes(headcfg, 8), bytes(dims, 8)},
-         uint64_t(nq) * hd, 32);
-    note(ForwardQueue::kNposPairU32, 1); /* dims is arg 1 */
-    if (!gemv(attn_o, L.attn, L.o)) return false;
+    /* P3.2: flash-decode attention — scores + softmax + av fused into one
+     * dispatch per layer (tiled online softmax, register accumulators).
+     * cfg = {nq, nkv, hd, n_pos}; n_pos is patch-noted per token. */
+    {
+      const uint32_t fl_cfg[4] = {nq, nkv, hd, n_pos};
+      push("amg_attn_flash_f32", {aid, aid, aid, aid},
+           {A + L.q, L.kv_k(l), L.kv_v(l), A + L.attn},
+           {bytes(fl_cfg, 16), bytes(&scale, 4)},
+           uint64_t(nq) * hd, hd);
+      note(ForwardQueue::kNposQuadU32, 0); /* cfg.w = n_pos */
+    }
+    /* P3.2: o-projection accumulates into the residual stream (fused
+     * add). Falls back to gemv + add for non-q4_k o tensors. */
+    if (attn_o->ggml_type == 12) {
+      const uint32_t o_k = uint32_t(attn_o->dims[0]);
+      const uint32_t o_rows = uint32_t(attn_o->dims[1]);
+      push("amg_gemv_q4_k_acc", {aid, aid, aid},
+           {W + attn_o->arena_offset, A + L.attn, A + L.x},
+           {bytes(&o_k, 4), bytes(&o_rows, 4)},
+           uint64_t((o_rows + 1) / 2) * 64, 64);
+    } else {
+      if (!gemv(attn_o, L.attn, L.o)) return false;
+      const uint32_t hidden0 = hp.embedding_length;
+      push("amg_add_f32", {aid, aid, aid}, {A + L.x, A + L.o, A + L.x},
+           {bytes(&hidden0, 4)}, (hidden0 + 31) / 32 * 32, 32);
+    }
 
     } /* dbg_part: attention */
     const uint32_t hidden = hp.embedding_length;
-    if (dbg_part != 1) {
-    push("amg_add_f32", {aid, aid, aid}, {A + L.x, A + L.o, A + L.x},
-         {bytes(&hidden, 4)}, (hidden + 31) / 32 * 32, 32);
-    } else {
-      push("amg_add_f32", {aid, aid, aid}, {A + L.x, A + L.o, A + L.x},
-           {bytes(&hidden, 4)}, (hidden + 31) / 32 * 32, 32);
-    }
 
     /* FFN block */
     if (dbg_part != 1) {
@@ -370,13 +388,22 @@ bool forward_once(const ModelGraph &g, const ModelHyperparams &hp,
       push("amg_moe_topk_f32", {aid, aid, aid},
            {A + L.moe_rlogits, A + L.moe_ids, A + L.moe_wts},
            {bytes(&n_expert, 4), bytes(&topk, 4)}, n_expert, n_expert);
-      /* gate + up for the top-k experts */
-      push("amg_moe_gateup_q4k", {aid, aid, aid, aid, aid, aid},
-           {W + gate_exps->arena_offset, W + up_exps->arena_offset, A + L.h,
-            A + L.moe_ids, A + L.moe_gate, A + L.moe_up},
-           {bytes(&hidden32, 4), bytes(&effn, 4), bytes(&topk, 4),
-            bytes(&gate_slice, 8)},
-           uint64_t((slots_rows + 1) / 2) * 64, 64);
+      /* gate + up for the top-k experts. rows-per-group is tunable: more
+       * groups (rpg=1, 32-thread) vs more rows per group (rpg=2, 64). */
+      {
+        static const uint32_t gate_rpg = [] {
+          const char *e = getenv("AMG_GATEUP_RPG");
+          return e && e[0] == '1' ? 1u : 2u;
+        }();
+        const uint32_t gate_group = gate_rpg * 32;
+        push("amg_moe_gateup_q4k", {aid, aid, aid, aid, aid, aid},
+             {W + gate_exps->arena_offset, W + up_exps->arena_offset, A + L.h,
+              A + L.moe_ids, A + L.moe_gate, A + L.moe_up},
+             {bytes(&hidden32, 4), bytes(&effn, 4), bytes(&topk, 4),
+              bytes(&gate_slice, 8), bytes(&gate_rpg, 4)},
+             uint64_t((slots_rows + gate_rpg - 1) / gate_rpg) * gate_group,
+             gate_group);
+      }
       /* swiglu over [topk][effn] */
       push("amg_swiglu_f32", {aid, aid, aid},
            {A + L.moe_gate, A + L.moe_up, A + L.moe_act},
@@ -392,9 +419,10 @@ bool forward_once(const ModelGraph &g, const ModelHyperparams &hp,
            {bytes(&effn, 4), bytes(&hidden32, 4), bytes(&topk, 4),
             bytes(&down_slice, 8)},
            uint64_t((down_rows + 1) / 2) * 64, 64);
-      /* weighted combine into o */
+      /* weighted combine, accumulating into the residual stream (fused
+       * add: the kernel does x[t] += sum_s wts[s]*outs[s][t]) */
       push("amg_moe_combine", {aid, aid, aid},
-           {A + L.moe_outs, A + L.moe_wts, A + L.o},
+           {A + L.moe_outs, A + L.moe_wts, A + L.x},
            {bytes(&hidden32, 4), bytes(&topk, 4)},
            (uint64_t(hidden32) + 63) / 64 * 64, 64);
     } else {
@@ -407,8 +435,12 @@ bool forward_once(const ModelGraph &g, const ModelHyperparams &hp,
       if (!gemv(ffn_down, L.act, L.o)) return false;
     }
     if (dbg_part != 1) {
-      push("amg_add_f32", {aid, aid, aid}, {A + L.x, A + L.o, A + L.x},
-           {bytes(&hidden, 4)}, (hidden + 31) / 32 * 32, 32);
+      /* dense path still needs the explicit residual add; the MoE path's
+       * amg_moe_combine already accumulates into x */
+      if (dense_ffn) {
+        push("amg_add_f32", {aid, aid, aid}, {A + L.x, A + L.o, A + L.x},
+             {bytes(&hidden, 4)}, (hidden + 31) / 32 * 32, 32);
+      }
     }
     } /* dbg_part: ffn */
 
@@ -450,6 +482,9 @@ bool forward_once(const ModelGraph &g, const ModelHyperparams &hp,
           break;
         case ForwardQueue::kNposPairU32:
           std::memcpy(arg.data() + 4, &n_pos_now, 4); /* uint2.y */
+          break;
+        case ForwardQueue::kNposQuadU32:
+          std::memcpy(arg.data() + 12, &n_pos_now, 4); /* uint4.w */
           break;
         default:
           break;

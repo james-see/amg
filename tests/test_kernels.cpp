@@ -120,7 +120,7 @@ int main() {
       "amg_gemm_q8_0_m", "amg_gemm_q4_k_m", "amg_gemm_q6_k_m",
       "amg_gemv_f16", "amg_gemm_f16_m", "amg_gemv_f32",
       "amg_moe_topk_f32", "amg_moe_gateup_q4k", "amg_moe_down_q6k", "amg_moe_down_q4k", "amg_moe_combine",
-      "amg_rmsnorm_f32", "amg_rope_neox_f32", "amg_swiglu_f32", "amg_qknorm_rope_f32",
+      "amg_rmsnorm_f32", "amg_rope_neox_f32", "amg_swiglu_f32", "amg_qknorm_rope_f32", "amg_attn_flash_f32", "amg_gemv_qkv", "amg_gemv_q4_k_acc",
       "amg_add_f32", "amg_rmsnorm_multi_f32", "amg_attn_gqa_simple_f32",
       "amg_kv_write_f32",
   };
@@ -761,6 +761,125 @@ int main() {
       });
       std::printf("  gateup: %.1f GB/s | down: %.1f GB/s\n",
                   gu_mb / 1e3 / (t_gu / 1e3), dn_mb / 1e3 / (t_dn / 1e3));
+      /* the rest of the per-layer MoE stack at real shapes */
+      {
+        /* router [2048, 128] F32 */
+        const uint64_t k_r = 2048, rows_r = 128;
+        std::vector<float> rw(rows_r * k_r);
+        for (size_t i = 0; i < rw.size(); ++i) rw[i] = -0.5f + float(i % 97) / 97.0f;
+        const uint64_t rwb = ctx.buffer_create(rw.size() * 4, rw.data(), &err);
+        const uint64_t rlb = ctx.buffer_create(rows_r * 4, nullptr, &err);
+        uint32_t kr = uint32_t(k_r), rr = uint32_t(rows_r);
+        double t_route = bench_moe("amg_gemv_f32 [router]", [&](std::vector<amg::KernelDispatch> &q) {
+          q.push_back(amg::KernelDispatch{"amg_gemv_f32", {rwb, xg, rlb}, {},
+              {bytes_arg(&kr, 4), bytes_arg(&rr, 4)},
+              uint64_t((rows_r + 1) / 2) * 64, 64});
+        });
+        std::printf("  router gemv: %.1f GB/s\n",
+                    double(rw.size() * 4) / 1e9 / (t_route / 1e3));
+        const uint64_t idb2 = ctx.buffer_create(rows_r * 4, nullptr, &err);
+        uint32_t ne128 = 128, tk8 = 8;
+        bench_moe("amg_moe_topk_f32", [&](std::vector<amg::KernelDispatch> &q) {
+          q.push_back(amg::KernelDispatch{"amg_moe_topk_f32", {rlb, idb2, rlb}, {},
+              {bytes_arg(&ne128, 4), bytes_arg(&tk8, 4)}, 128, 128});
+        });
+        bench_moe("amg_swiglu_f32 [6144]", [&](std::vector<amg::KernelDispatch> &q) {
+          uint32_t n6144 = 6144;
+          q.push_back(amg::KernelDispatch{"amg_swiglu_f32", {yg, yg, yg}, {},
+              {bytes_arg(&n6144, 4)}, 6144, 64});
+        });
+        bench_moe("amg_moe_combine", [&](std::vector<amg::KernelDispatch> &q) {
+          uint32_t hid = 2048, ns8 = 8;
+          q.push_back(amg::KernelDispatch{"amg_moe_combine", {yd, rlb, yd}, {},
+              {bytes_arg(&hid, 4), bytes_arg(&ns8, 4)}, 2048, 64});
+        });
+        bench_moe("amg_rmsnorm_multi [2048]", [&](std::vector<amg::KernelDispatch> &q) {
+          uint32_t hid = 2048, one = 1;
+          float eps6 = 1e-6f;
+          q.push_back(amg::KernelDispatch{"amg_rmsnorm_multi_f32", {xg, rwb, rlb}, {},
+              {bytes_arg(&hid, 4), bytes_arg(&one, 4), bytes_arg(&eps6, 4),
+               bytes_arg(&hid, 4)}, 128, 128});
+        });
+        ctx.buffer_release(rwb);
+        ctx.buffer_release(rlb);
+        ctx.buffer_release(idb2);
+      }
+      /* attention fusions at the 30B shapes: qkv [2048->4096/512/512] and
+       * o-acc [4096->2048] vs the plain gemvs */
+      {
+        const uint64_t k_a = 2048;
+        const uint64_t rq = 4096, rk = 512, rv = 512, ro = 2048;
+        auto raw_q = random_bytes(rq * (k_a / 256) * 144);
+        mask_d_scalars(raw_q, 12, k_a);
+        auto raw_k = random_bytes(rk * (k_a / 256) * 144);
+        mask_d_scalars(raw_k, 12, k_a);
+        auto raw_v = random_bytes(rv * (k_a / 256) * 210);
+        mask_d_scalars(raw_v, 14, k_a);
+        auto raw_o = random_bytes(ro * (k_a / 256) * 144);
+        mask_d_scalars(raw_o, 12, k_a);
+        const uint64_t rrq = amg::repacked_row_bytes(12, k_a);
+        const uint64_t rrv = amg::repacked_row_bytes(14, k_a);
+        std::vector<uint8_t> wq2(rrq * rq), wk2(rrq * rk), wv2(rrv * rv),
+            wo2(rrq * ro);
+        for (uint64_t r = 0; r < rq; ++r)
+          amg::repack_row(12, raw_q.data() + r * (k_a / 256) * 144,
+                          wq2.data() + r * rrq, k_a);
+        for (uint64_t r = 0; r < rk; ++r)
+          amg::repack_row(12, raw_k.data() + r * (k_a / 256) * 144,
+                          wk2.data() + r * rrq, k_a);
+        for (uint64_t r = 0; r < rv; ++r)
+          amg::repack_row(14, raw_v.data() + r * (k_a / 256) * 210,
+                          wv2.data() + r * rrv, k_a);
+        for (uint64_t r = 0; r < ro; ++r)
+          amg::repack_row(12, raw_o.data() + r * (k_a / 256) * 144,
+                          wo2.data() + r * rrq, k_a);
+        const uint64_t bq = ctx.buffer_create(wq2.size(), wq2.data(), &err);
+        const uint64_t bk2 = ctx.buffer_create(wk2.size(), wk2.data(), &err);
+        const uint64_t bv2 = ctx.buffer_create(wv2.size(), wv2.data(), &err);
+        const uint64_t bo2 = ctx.buffer_create(wo2.size(), wo2.data(), &err);
+        const uint64_t yq2 = ctx.buffer_create((rq + rk + rv) * 4, nullptr, &err);
+        const uint64_t yo2 = ctx.buffer_create(ro * 4, nullptr, &err);
+        const uint64_t xq2 = ctx.buffer_create(k_a * 4, nullptr, &err);
+        uint32_t ka = uint32_t(k_a), rqu = uint32_t(rq), rku = uint32_t(rk),
+                 rvu = uint32_t(rv), rou = uint32_t(ro);
+        bench_moe("amg_gemv_qkv (fused)", [&](std::vector<amg::KernelDispatch> &q) {
+          q.push_back(amg::KernelDispatch{"amg_gemv_qkv",
+              {bq, bk2, bv2, xq2, yq2, yq2, yq2}, {},
+              {bytes_arg(&ka, 4), bytes_arg(&rqu, 4), bytes_arg(&rku, 4),
+               bytes_arg(&rvu, 4)},
+              uint64_t((rq + rk + rv + 1) / 2) * 64, 64});
+        });
+        bench_moe("q+k+v gemvs (3 dispatches)", [&](std::vector<amg::KernelDispatch> &q) {
+          q.push_back(amg::KernelDispatch{"amg_gemv_q4_k", {bq, xq2, yq2}, {},
+              {bytes_arg(&ka, 4), bytes_arg(&rqu, 4)},
+              uint64_t((rq + 1) / 2) * 64, 64});
+          q.push_back(amg::KernelDispatch{"amg_gemv_q4_k", {bk2, xq2, yq2}, {},
+              {bytes_arg(&ka, 4), bytes_arg(&rku, 4)},
+              uint64_t((rk + 1) / 2) * 64, 64});
+          q.push_back(amg::KernelDispatch{"amg_gemv_q6_k", {bv2, xq2, yq2}, {},
+              {bytes_arg(&ka, 4), bytes_arg(&rvu, 4)},
+              uint64_t((rv + 1) / 2) * 64, 64});
+        });
+        bench_moe("amg_gemv_q4_k_acc (o-acc)", [&](std::vector<amg::KernelDispatch> &q) {
+          q.push_back(amg::KernelDispatch{"amg_gemv_q4_k_acc",
+              {bo2, xq2, yo2}, {},
+              {bytes_arg(&ka, 4), bytes_arg(&rou, 4)},
+              uint64_t((ro + 1) / 2) * 64, 64});
+        });
+        bench_moe("amg_gemv_q4_k (o plain)", [&](std::vector<amg::KernelDispatch> &q) {
+          q.push_back(amg::KernelDispatch{"amg_gemv_q4_k",
+              {bo2, xq2, yo2}, {},
+              {bytes_arg(&ka, 4), bytes_arg(&rou, 4)},
+              uint64_t((ro + 1) / 2) * 64, 64});
+        });
+        ctx.buffer_release(bq);
+        ctx.buffer_release(bk2);
+        ctx.buffer_release(bv2);
+        ctx.buffer_release(bo2);
+        ctx.buffer_release(yq2);
+        ctx.buffer_release(yo2);
+        ctx.buffer_release(xq2);
+      }
       ctx.buffer_release(wg);
       ctx.buffer_release(wd);
       ctx.buffer_release(xg);
