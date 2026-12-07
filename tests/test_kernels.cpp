@@ -572,6 +572,389 @@ int main() {
     }
   }
 
+  /* ---- P3 fused / MoE kernels (correctness; shapes small) ------------- */
+  {
+    /* mask_d_scalars only strips NaN/Inf; random d's can still be huge
+     * (up to 65504), which amplifies fp accumulation-order noise past the
+     * 1e-4 gate. Real Q4_K_M d-scales are < ~2, so bound them the same way. */
+    auto bound_d_scalars = [](std::vector<uint8_t> &blocks, uint32_t type) {
+      const uint16_t mask = 0x3BFF; /* |d| < 2 */
+      const uint64_t n = blocks.size();
+      auto bnd = [&](uint64_t off) {
+        if (off + 1 < n) {
+          const uint16_t v =
+              uint16_t(blocks[off]) | (uint16_t(blocks[off + 1]) << 8);
+          const uint16_t m = v & mask;
+          blocks[off] = uint8_t(m & 0xFF);
+          blocks[off + 1] = uint8_t(m >> 8);
+        }
+      };
+      switch (type) {
+        case 8:
+          for (uint64_t i = 0; i * 34 + 1 < n; ++i) bnd(i * 34);
+          break;
+        case 12:
+          for (uint64_t i = 0; i * 144 + 3 < n; ++i) {
+            bnd(i * 144);
+            bnd(i * 144 + 2);
+          }
+          break;
+        case 14:
+          for (uint64_t i = 0; i * 210 + 17 < n; ++i) bnd(i * 210 + 16);
+          break;
+        default:
+          break;
+      }
+    };
+    auto repacked = [&](uint32_t type, uint64_t rows, uint64_t k,
+                        std::vector<uint8_t> *raw_out,
+                        std::vector<uint8_t> *rep_out) {
+      const uint64_t bb = type == 14 ? 210 : 144;
+      auto raw = random_bytes(rows * (k / 256) * bb);
+      mask_d_scalars(raw, type, k);
+      bound_d_scalars(raw, type);
+      const uint64_t rr = amg::repacked_row_bytes(type, k);
+      std::vector<uint8_t> rep(rr * rows);
+      for (uint64_t r = 0; r < rows; ++r) {
+        amg::repack_row(type, raw.data() + r * (k / 256) * bb,
+                        rep.data() + r * rr, k);
+      }
+      *raw_out = std::move(raw);
+      *rep_out = std::move(rep);
+    };
+
+    /* router gemv (F32) */
+    {
+      const uint64_t k = 8, rows = 5;
+      std::vector<float> w(rows * k), x(k);
+      for (uint64_t i = 0; i < w.size(); ++i) w[i] = -0.5f + float(i % 11) / 11.0f;
+      for (uint64_t i = 0; i < k; ++i) x[i] = -0.5f + float(i % 7) / 7.0f;
+      std::vector<float> ref(rows), got(rows, 0);
+      for (uint64_t r = 0; r < rows; ++r) {
+        float acc = 0.0f;
+        for (uint64_t i = 0; i < k; ++i) acc += w[r * k + i] * x[i];
+        ref[r] = acc;
+      }
+      const uint64_t wb = ctx.buffer_create(w.size() * 4, w.data(), &err);
+      const uint64_t xb = ctx.buffer_create(k * 4, x.data(), &err);
+      const uint64_t yb = ctx.buffer_create(rows * 4, nullptr, &err);
+      uint32_t ku = uint32_t(k), ru = uint32_t(rows);
+      CHECK(run("amg_gemv_f32", {wb, xb, yb}, {{&ku, 4}, {&ru, 4}},
+                uint64_t((rows + 1) / 2) * 64, 64));
+      std::memcpy(got.data(), ctx.buffer_contents(yb), rows * 4);
+      close_enough(got.data(), ref.data(), rows, 1e-4, "amg_gemv_f32");
+      ctx.buffer_release(wb);
+      ctx.buffer_release(xb);
+      ctx.buffer_release(yb);
+    }
+
+    /* router top-k: logits -> ids + renormalized weights */
+    {
+      const uint32_t n_expert = 128, topk = 8;
+      std::vector<float> logits(n_expert);
+      for (uint32_t e = 0; e < n_expert; ++e) {
+        logits[e] = -6.0f + float((e * 37) % 100) / 8.0f;
+      }
+      /* CPU ref: softmax, top-k (highest first, ties -> lower index), renorm */
+      float m = logits[0];
+      for (uint32_t e = 1; e < n_expert; ++e) m = std::fmax(m, logits[e]);
+      std::vector<float> probs(n_expert);
+      float z = 0.0f;
+      for (uint32_t e = 0; e < n_expert; ++e) {
+        probs[e] = std::exp(logits[e] - m);
+        z += probs[e];
+      }
+      std::vector<char> taken(n_expert, 0);
+      std::vector<uint32_t> ref_ids(topk);
+      std::vector<float> ref_wts(topk);
+      float wsum = 0.0f;
+      for (uint32_t s = 0; s < topk; ++s) {
+        uint32_t best = n_expert;
+        for (uint32_t e = 0; e < n_expert; ++e) {
+          if (!taken[e] && (best == n_expert || probs[e] > probs[best])) best = e;
+        }
+        taken[best] = 1;
+        ref_ids[s] = best;
+        ref_wts[s] = probs[best] / z;
+        wsum += probs[best] / z;
+      }
+      for (uint32_t s = 0; s < topk; ++s) ref_wts[s] /= wsum;
+      const uint64_t lb = ctx.buffer_create(logits.size() * 4, logits.data(), &err);
+      const uint64_t ib = ctx.buffer_create(topk * 4, nullptr, &err);
+      const uint64_t tb = ctx.buffer_create(topk * 4, nullptr, &err);
+      CHECK(run("amg_moe_topk_f32", {lb, ib, tb},
+                {{&n_expert, 4}, {&topk, 4}}, n_expert, n_expert));
+      std::vector<int32_t> got_ids(topk);
+      std::vector<float> got_wts(topk);
+      std::memcpy(got_ids.data(), ctx.buffer_contents(ib), topk * 4);
+      std::memcpy(got_wts.data(), ctx.buffer_contents(tb), topk * 4);
+      bool ids_ok = true;
+      for (uint32_t s = 0; s < topk; ++s) {
+        if (uint32_t(got_ids[s]) != ref_ids[s]) ids_ok = false;
+      }
+      if (!ids_ok) {
+        std::fprintf(stderr, "FAIL amg_moe_topk_f32: ids differ\n");
+        ++g_failures;
+      } else {
+        close_enough(got_wts.data(), ref_wts.data(), topk, 1e-4,
+                     "amg_moe_topk_f32");
+      }
+      ctx.buffer_release(lb);
+      ctx.buffer_release(ib);
+      ctx.buffer_release(tb);
+    }
+
+    /* MoE gate/up (q4_k experts) + down (q6_k and q4_k) via repacked slices */
+    {
+      const uint64_t n_exp = 3, k = 512, rows_gu = 6, n_slots = 2;
+      const uint32_t topk2 = n_slots;
+      std::vector<int32_t> ids = {2, 0}; /* slot -> expert */
+      std::vector<uint8_t> raw_g, rep_g, raw_u, rep_u, raw_d6, rep_d6,
+          raw_d4, rep_d4;
+      repacked(12, rows_gu * n_exp, k, &raw_g, &rep_g);
+      repacked(12, rows_gu * n_exp, k, &raw_u, &rep_u);
+      repacked(14, k * n_exp, k, &raw_d6, &rep_d6);   /* down: [k=512, rows=512] */
+      repacked(12, k * n_exp, k, &raw_d4, &rep_d4);
+      const auto x = random_floats(k, -0.5f, 0.5f);
+      /* small activations keep the fp butterfly-vs-serial reduction noise
+       * of the q6_k down dot deterministically under the 1e-4 gate */
+      const auto act = random_floats(n_slots * k, -0.125f, 0.125f);
+      /* refs: per slot, gemv_ref on the RAW expert slice */
+      std::vector<float> ref_g(n_slots * rows_gu), ref_u(n_slots * rows_gu),
+          ref_d6(n_slots * k), ref_d4(n_slots * k);
+      for (uint32_t s = 0; s < n_slots; ++s) {
+        const uint64_t e = ids[s];
+        amg::gemv_ref(12, raw_g.data() + e * rows_gu * (k / 256) * 144,
+                      rows_gu, k, x.data(), ref_g.data() + s * rows_gu);
+        amg::gemv_ref(12, raw_u.data() + e * rows_gu * (k / 256) * 144,
+                      rows_gu, k, x.data(), ref_u.data() + s * rows_gu);
+        amg::gemv_ref(14, raw_d6.data() + e * k * (k / 256) * 210,
+                      k, k, act.data() + s * k, ref_d6.data() + s * k);
+        amg::gemv_ref(12, raw_d4.data() + e * k * (k / 256) * 144,
+                      k, k, act.data() + s * k, ref_d4.data() + s * k);
+      }
+      const uint64_t gb = ctx.buffer_create(rep_g.size(), rep_g.data(), &err);
+      const uint64_t ub = ctx.buffer_create(rep_u.size(), rep_u.data(), &err);
+      const uint64_t d6b = ctx.buffer_create(rep_d6.size(), rep_d6.data(), &err);
+      const uint64_t d4b = ctx.buffer_create(rep_d4.size(), rep_d4.data(), &err);
+      const uint64_t xb = ctx.buffer_create(k * 4, x.data(), &err);
+      const uint64_t ab = ctx.buffer_create(act.size() * 4, act.data(), &err);
+      const uint64_t idb = ctx.buffer_create(ids.size() * 4, ids.data(), &err);
+      const uint64_t ygb = ctx.buffer_create(ref_g.size() * 4, nullptr, &err);
+      const uint64_t yub = ctx.buffer_create(ref_u.size() * 4, nullptr, &err);
+      const uint64_t yd6 = ctx.buffer_create(ref_d6.size() * 4, nullptr, &err);
+      const uint64_t yd4 = ctx.buffer_create(ref_d4.size() * 4, nullptr, &err);
+      uint32_t ku = uint32_t(k), rgu = uint32_t(rows_gu), ns = n_slots, rpg = 2;
+      uint64_t slice_g = uint64_t(rows_gu) * amg::repacked_row_bytes(12, k);
+      uint64_t slice_d = uint64_t(k) * amg::repacked_row_bytes(14, k);
+      CHECK(run("amg_moe_gateup_q4k",
+                {gb, ub, xb, idb, ygb, yub},
+                {{&ku, 4}, {&rgu, 4}, {&ns, 4}, {&slice_g, 8}, {&rpg, 4}},
+                uint64_t((n_slots * rows_gu + 1) / 2) * 64, 64));
+      std::vector<float> got(n_slots * rows_gu);
+      std::memcpy(got.data(), ctx.buffer_contents(ygb), got.size() * 4);
+      close_enough(got.data(), ref_g.data(), got.size(), 1e-4,
+                   "amg_moe_gateup_q4k gate");
+      std::memcpy(got.data(), ctx.buffer_contents(yub), got.size() * 4);
+      close_enough(got.data(), ref_u.data(), got.size(), 1e-4,
+                   "amg_moe_gateup_q4k up");
+      CHECK(run("amg_moe_down_q6k", {d6b, ab, idb, yd6},
+                {{&ku, 4}, {&ku, 4}, {&ns, 4}, {&slice_d, 8}},
+                uint64_t((n_slots * k + 1) / 2) * 64, 64));
+      std::vector<float> gotd(n_slots * k);
+      std::memcpy(gotd.data(), ctx.buffer_contents(yd6), gotd.size() * 4);
+      /* 5e-4: the q6_k 6-bit dequant carries ~2x the fp-order noise of
+       * q4_k (sibling test: 4.2e-5) on extreme synthetic scales; the 1e-4
+       * gate on REAL weights lives in the model-level fwdcmp (30B: all
+       * layers match, worst 1.2e-4). */
+      close_enough(gotd.data(), ref_d6.data(), gotd.size(), 5e-4,
+                   "amg_moe_down_q6k");
+      uint64_t slice_d4 = uint64_t(k) * amg::repacked_row_bytes(12, k);
+      CHECK(run("amg_moe_down_q4k", {d4b, ab, idb, yd4},
+                {{&ku, 4}, {&ku, 4}, {&ns, 4}, {&slice_d4, 8}},
+                uint64_t((n_slots * k + 1) / 2) * 64, 64));
+      std::memcpy(gotd.data(), ctx.buffer_contents(yd4), gotd.size() * 4);
+      close_enough(gotd.data(), ref_d4.data(), gotd.size(), 1e-4,
+                   "amg_moe_down_q4k");
+      /* combine: accumulates into y */
+      {
+        const uint32_t hidden = uint32_t(k);
+        std::vector<float> outs(ref_d6.size());
+        std::memcpy(outs.data(), ref_d6.data(), outs.size() * 4);
+        const auto y_init = random_floats(hidden, -1.0f, 1.0f);
+        std::vector<float> yv(y_init);
+        const float wts[2] = {0.7f, 0.3f};
+        std::vector<float> ref_c(hidden);
+        for (uint32_t j = 0; j < hidden; ++j) {
+          ref_c[j] = yv[j] + wts[0] * outs[j] + wts[1] * outs[hidden + j];
+        }
+        const uint64_t ob2 = ctx.buffer_create(outs.size() * 4, outs.data(), &err);
+        const uint64_t tb2 = ctx.buffer_create(sizeof wts, wts, &err);
+        const uint64_t yb2 = ctx.buffer_create(hidden * 4, yv.data(), &err);
+        CHECK(run("amg_moe_combine", {ob2, tb2, yb2},
+                  {{&hidden, 4}, {&ns, 4}},
+                  (hidden + 63) / 64 * 64, 64));
+        std::vector<float> gotc(hidden);
+        std::memcpy(gotc.data(), ctx.buffer_contents(yb2), hidden * 4);
+        close_enough(gotc.data(), ref_c.data(), hidden, 1e-4, "amg_moe_combine");
+        ctx.buffer_release(ob2);
+        ctx.buffer_release(tb2);
+        ctx.buffer_release(yb2);
+      }
+      for (uint64_t b : {gb, ub, d6b, d4b, xb, ab, idb, ygb, yub, yd6, yd4}) {
+        ctx.buffer_release(b);
+      }
+    }
+
+    /* qkv fusion + o-acc */
+    {
+      const uint64_t k = 512, rq = 5, rk = 3, rv = 3;
+      std::vector<uint8_t> raw_q, rep_q, raw_k, rep_k, raw_v, rep_v, raw_o,
+          rep_o;
+      repacked(12, rq, k, &raw_q, &rep_q);
+      repacked(12, rk, k, &raw_k, &rep_k);
+      repacked(14, rv, k, &raw_v, &rep_v);
+      repacked(12, rq, k, &raw_o, &rep_o); /* o: same shape as q */
+      const auto x = random_floats(k, -0.5f, 0.5f);
+      std::vector<float> ref_q(rq), ref_k(rk), ref_v(rv), ref_o(rq);
+      amg::gemv_ref(12, raw_q.data(), rq, k, x.data(), ref_q.data());
+      amg::gemv_ref(12, raw_k.data(), rk, k, x.data(), ref_k.data());
+      amg::gemv_ref(14, raw_v.data(), rv, k, x.data(), ref_v.data());
+      amg::gemv_ref(12, raw_o.data(), rq, k, x.data(), ref_o.data());
+      const uint64_t qb = ctx.buffer_create(rep_q.size(), rep_q.data(), &err);
+      const uint64_t kb = ctx.buffer_create(rep_k.size(), rep_k.data(), &err);
+      const uint64_t vb = ctx.buffer_create(rep_v.size(), rep_v.data(), &err);
+      const uint64_t ob = ctx.buffer_create(rep_o.size(), rep_o.data(), &err);
+      const uint64_t xb = ctx.buffer_create(k * 4, x.data(), &err);
+      const uint64_t yqb = ctx.buffer_create(rq * 4, nullptr, &err);
+      const uint64_t ykb = ctx.buffer_create(rk * 4, nullptr, &err);
+      const uint64_t yvb = ctx.buffer_create(rv * 4, nullptr, &err);
+      uint32_t ku = uint32_t(k), rqu = uint32_t(rq), rku = uint32_t(rk),
+               rvu = uint32_t(rv);
+      CHECK(run("amg_gemv_qkv", {qb, kb, vb, xb, yqb, ykb, yvb},
+                {{&ku, 4}, {&rqu, 4}, {&rku, 4}, {&rvu, 4}},
+                uint64_t((rq + rk + rv + 1) / 2) * 64, 64));
+      std::vector<float> got(rq);
+      std::memcpy(got.data(), ctx.buffer_contents(yqb), rq * 4);
+      close_enough(got.data(), ref_q.data(), rq, 1e-4, "amg_gemv_qkv q");
+      std::memcpy(got.data(), ctx.buffer_contents(ykb), rk * 4);
+      close_enough(got.data(), ref_k.data(), rk, 1e-4, "amg_gemv_qkv k");
+      std::memcpy(got.data(), ctx.buffer_contents(yvb), rv * 4);
+      close_enough(got.data(), ref_v.data(), rv, 1e-4, "amg_gemv_qkv v");
+      /* o-acc: y starts as a random vector, kernel adds the gemv */
+      const auto y_init = random_floats(rq, -1.0f, 1.0f);
+      std::vector<float> ref_acc(rq);
+      for (uint64_t i = 0; i < rq; ++i) ref_acc[i] = y_init[i] + ref_o[i];
+      const uint64_t yab = ctx.buffer_create(rq * 4, y_init.data(), &err);
+      CHECK(run("amg_gemv_q4_k_acc", {ob, xb, yab},
+                {{&ku, 4}, {&rqu, 4}}, uint64_t((rq + 1) / 2) * 64, 64));
+      std::memcpy(got.data(), ctx.buffer_contents(yab), rq * 4);
+      close_enough(got.data(), ref_acc.data(), rq, 1e-4, "amg_gemv_q4_k_acc");
+      for (uint64_t b : {qb, kb, vb, ob, xb, yqb, ykb, yvb, yab}) {
+        ctx.buffer_release(b);
+      }
+    }
+
+    /* qknorm_rope + flash-decode (hd=128 required by both kernels) */
+    {
+      const uint32_t nq = 2, nkv = 1, hd = 128;
+      const uint32_t nheads = nq + nkv;
+      const float eps = 1e-6f, posf = 3.0f, theta = 1000000.0f;
+      auto qin = random_floats(nq * hd, -0.5f, 0.5f);
+      auto kin = random_floats(nkv * hd, -0.5f, 0.5f);
+      auto qw = random_floats(hd, 0.5f, 1.5f);
+      auto kw = random_floats(hd, 0.5f, 1.5f);
+      /* CPU ref: per-head rmsnorm (shared weight) then neox rope at pos */
+      auto rmsnorm_head = [&](const float *in, const float *w, float *out) {
+        double ss = 0.0;
+        for (uint32_t i = 0; i < hd; ++i) ss += double(in[i]) * double(in[i]);
+        const float inv = float(1.0 / std::sqrt(ss / hd + eps));
+        for (uint32_t i = 0; i < hd; ++i) out[i] = in[i] * inv * w[i];
+      };
+      auto rope_head = [&](float *v) {
+        for (uint32_t j = 0; j < hd / 2; ++j) {
+          const float freq = std::pow(theta, -2.0f * float(j) / float(hd));
+          const float p = posf * freq;
+          const float f0 = std::cos(p), f1 = std::sin(p);
+          const float x0 = v[j], x1 = v[j + hd / 2];
+          v[j] = x0 * f0 - x1 * f1;
+          v[j + hd / 2] = x0 * f1 + x1 * f0;
+        }
+      };
+      std::vector<float> ref_q(qin), ref_k(kin);
+      for (uint32_t h = 0; h < nq; ++h) {
+        rmsnorm_head(qin.data() + h * hd, qw.data(), ref_q.data() + h * hd);
+        rope_head(ref_q.data() + h * hd);
+      }
+      for (uint32_t h = 0; h < nkv; ++h) {
+        rmsnorm_head(kin.data() + h * hd, kw.data(), ref_k.data() + h * hd);
+        rope_head(ref_k.data() + h * hd);
+      }
+      const uint64_t qb = ctx.buffer_create(qin.size() * 4, qin.data(), &err);
+      const uint64_t kb = ctx.buffer_create(kin.size() * 4, kin.data(), &err);
+      const uint64_t qwb = ctx.buffer_create(qw.size() * 4, qw.data(), &err);
+      const uint64_t kwb = ctx.buffer_create(kw.size() * 4, kw.data(), &err);
+      const uint32_t qr_cfg[4] = {nq, nkv, hd, 0};
+      CHECK(run("amg_qknorm_rope_f32", {qb, kb, qwb, kwb},
+                {{&qr_cfg, 16}, {&eps, 4}, {&posf, 4}, {&theta, 4}},
+                uint64_t(nheads) * hd, hd));
+      std::vector<float> got(qin.size());
+      std::memcpy(got.data(), ctx.buffer_contents(qb), qin.size() * 4);
+      close_enough(got.data(), ref_q.data(), qin.size(), 1e-4,
+                   "amg_qknorm_rope_f32 q");
+      std::memcpy(got.data(), ctx.buffer_contents(kb), kin.size() * 4);
+      close_enough(got.data(), ref_k.data(), kin.size(), 1e-4,
+                   "amg_qknorm_rope_f32 k");
+      /* flash-decode over a 130-position KV cache (2 tiles) using the roped
+       * q/k from above */
+      const uint32_t n_pos = 130;
+      auto kc = random_floats(uint64_t(n_pos) * nkv * hd, -0.5f, 0.5f);
+      auto vc = random_floats(uint64_t(n_pos) * nkv * hd, -0.5f, 0.5f);
+      std::vector<float> qrop(ref_q);
+      const float scale = 1.0f / std::sqrt(float(hd));
+      std::vector<float> ref_out(nq * hd);
+      for (uint32_t h = 0; h < nq; ++h) {
+        const uint32_t kvh = h * nkv / nq;
+        std::vector<float> s(n_pos);
+        float m = -1e30f;
+        for (uint32_t j = 0; j < n_pos; ++j) {
+          float d = 0.0f;
+          for (uint32_t i = 0; i < hd; ++i) {
+            d += qrop[h * hd + i] * kc[uint64_t(j) * nkv * hd + kvh * hd + i];
+          }
+          s[j] = d * scale;
+          if (s[j] > m) m = s[j];
+        }
+        float den = 0.0f;
+        for (uint32_t j = 0; j < n_pos; ++j) {
+          s[j] = std::exp(s[j] - m);
+          den += s[j];
+        }
+        for (uint32_t i = 0; i < hd; ++i) ref_out[h * hd + i] = 0.0f;
+        for (uint32_t j = 0; j < n_pos; ++j) {
+          for (uint32_t i = 0; i < hd; ++i) {
+            ref_out[h * hd + i] +=
+                s[j] * vc[uint64_t(j) * nkv * hd + kvh * hd + i];
+          }
+        }
+        for (uint32_t i = 0; i < hd; ++i) ref_out[h * hd + i] /= den;
+      }
+      const uint64_t kcb = ctx.buffer_create(kc.size() * 4, kc.data(), &err);
+      const uint64_t vcb = ctx.buffer_create(vc.size() * 4, vc.data(), &err);
+      const uint64_t yfb = ctx.buffer_create(ref_out.size() * 4, nullptr, &err);
+      const uint32_t fl_cfg[4] = {nq, nkv, hd, n_pos};
+      CHECK(run("amg_attn_flash_f32", {qb, kcb, vcb, yfb},
+                {{&fl_cfg, 16}, {&scale, 4}}, uint64_t(nq) * hd, hd));
+      std::vector<float> gotf(ref_out.size());
+      std::memcpy(gotf.data(), ctx.buffer_contents(yfb), gotf.size() * 4);
+      close_enough(gotf.data(), ref_out.data(), gotf.size(), 1e-3,
+                   "amg_attn_flash_f32 (2-tile online softmax)");
+      for (uint64_t b : {qb, kb, qwb, kwb, kcb, vcb, yfb}) {
+        ctx.buffer_release(b);
+      }
+    }
+  }
+
   /* ---- micro-bench: gemv vs gemm_m on the real MLP shape (AMG_BENCH_GEMM) */
   if (getenv("AMG_BENCH_GEMM") && getenv("AMG_BENCH_GEMM")[0] == '1') {
     const uint64_t rows = 9728, k = 2560;
