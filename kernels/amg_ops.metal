@@ -1374,13 +1374,12 @@ kernel void amg_moe_gateup_q4k(const device uint8_t *gw [[buffer(0)]],
                                const device uint8_t *uw [[buffer(1)]],
                                const device float *x [[buffer(2)]],
                                const device int32_t *ids [[buffer(3)]],
-                               device float *yg [[buffer(4)]],
-                               device float *yu [[buffer(5)]],
-                               constant uint32_t &k [[buffer(6)]],
-                               constant uint32_t &rows [[buffer(7)]],
-                               constant uint32_t &n_slots [[buffer(8)]],
-                               constant uint64_t &slice_stride [[buffer(9)]],
-                               constant uint32_t &rpg [[buffer(10)]],
+                               device float *yact [[buffer(4)]],
+                               constant uint32_t &k [[buffer(5)]],
+                               constant uint32_t &rows [[buffer(6)]],
+                               constant uint32_t &n_slots [[buffer(7)]],
+                               constant uint64_t &slice_stride [[buffer(8)]],
+                               constant uint32_t &rpg [[buffer(9)]],
                                uint gid [[thread_position_in_grid]],
                                uint lane [[thread_position_in_threadgroup]],
                                uint lsid [[thread_index_in_simdgroup]]) {
@@ -1397,8 +1396,10 @@ kernel void amg_moe_gateup_q4k(const device uint8_t *gw [[buffer(0)]],
     const device uint8_t *gnib = ghdr + (size_t)nblk * 16;
     const device uint8_t *uhdr = uw + row_off;
     const device uint8_t *unib = uhdr + (size_t)nblk * 16;
-    /* scalar dual-acc (lean dequant at M=1) with the x walk SHARED by the
-     * gate and up dots: four independent FMA chains. */
+    /* one x walk feeds both dots; four independent FMA chains. The swiglu
+     * epilogue (act = up * silu(gate)) runs in-register on the two dot
+     * results -- the gate/up buffers and the separate swiglu dispatch
+     * are gone. */
     float a0g = 0.0f, a1g = 0.0f, a0u = 0.0f, a1u = 0.0f;
     uint8_t s0, m0, s1, m1;
     for (uint c = lsid; c < nchunks; c += 64) {
@@ -1471,8 +1472,8 @@ kernel void amg_moe_gateup_q4k(const device uint8_t *gw [[buffer(0)]],
     const float tg = simd_sum(a0g + a1g);
     const float tu = simd_sum(a0u + a1u);
     if (lsid == 0) {
-        yg[(size_t)slot * rows + row] = tg;
-        yu[(size_t)slot * rows + row] = tu;
+        /* amg_swiglu_f32's exact formula, in-register */
+        yact[(size_t)slot * rows + row] = tu * (tg / (1.0f + exp(-tg)));
     }
 }
 

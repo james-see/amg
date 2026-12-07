@@ -396,19 +396,15 @@ bool forward_once(const ModelGraph &g, const ModelHyperparams &hp,
           return e && e[0] == '1' ? 1u : 2u;
         }();
         const uint32_t gate_group = gate_rpg * 32;
-        push("amg_moe_gateup_q4k", {aid, aid, aid, aid, aid, aid},
+        push("amg_moe_gateup_q4k", {aid, aid, aid, aid, aid},
              {W + gate_exps->arena_offset, W + up_exps->arena_offset, A + L.h,
-              A + L.moe_ids, A + L.moe_gate, A + L.moe_up},
+              A + L.moe_ids, A + L.moe_act},
              {bytes(&hidden32, 4), bytes(&effn, 4), bytes(&topk, 4),
               bytes(&gate_slice, 8), bytes(&gate_rpg, 4)},
              uint64_t((slots_rows + gate_rpg - 1) / gate_rpg) * gate_group,
              gate_group);
       }
-      /* swiglu over [topk][effn] */
-      push("amg_swiglu_f32", {aid, aid, aid},
-           {A + L.moe_gate, A + L.moe_up, A + L.moe_act},
-           {bytes(&slots_rows, 4)},
-           (uint64_t(slots_rows) + 63) / 64 * 64, 64);
+      /* (swiglu is fused into the gateup epilogue: yact = up * silu(gate) */
       /* down gemv per slot (per-slot activations) */
       const uint32_t down_rows = topk * hidden32;
       const char *down_kernel =

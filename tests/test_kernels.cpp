@@ -741,23 +741,24 @@ int main() {
       const uint64_t ab = ctx.buffer_create(act.size() * 4, act.data(), &err);
       const uint64_t idb = ctx.buffer_create(ids.size() * 4, ids.data(), &err);
       const uint64_t ygb = ctx.buffer_create(ref_g.size() * 4, nullptr, &err);
-      const uint64_t yub = ctx.buffer_create(ref_u.size() * 4, nullptr, &err);
       const uint64_t yd6 = ctx.buffer_create(ref_d6.size() * 4, nullptr, &err);
       const uint64_t yd4 = ctx.buffer_create(ref_d4.size() * 4, nullptr, &err);
       uint32_t ku = uint32_t(k), rgu = uint32_t(rows_gu), ns = n_slots, rpg = 2;
       uint64_t slice_g = uint64_t(rows_gu) * amg::repacked_row_bytes(12, k);
       uint64_t slice_d = uint64_t(k) * amg::repacked_row_bytes(14, k);
+      /* the kernel emits act = up * silu(gate) directly (fused epilogue) */
+      std::vector<float> ref_act(ref_g.size());
+      for (size_t i = 0; i < ref_g.size(); ++i) {
+        ref_act[i] = ref_u[i] * (ref_g[i] / (1.0f + std::exp(-ref_g[i])));
+      }
       CHECK(run("amg_moe_gateup_q4k",
-                {gb, ub, xb, idb, ygb, yub},
+                {gb, ub, xb, idb, ygb},
                 {{&ku, 4}, {&rgu, 4}, {&ns, 4}, {&slice_g, 8}, {&rpg, 4}},
                 uint64_t((n_slots * rows_gu + 1) / 2) * 64, 64));
       std::vector<float> got(n_slots * rows_gu);
       std::memcpy(got.data(), ctx.buffer_contents(ygb), got.size() * 4);
-      close_enough(got.data(), ref_g.data(), got.size(), 1e-4,
-                   "amg_moe_gateup_q4k gate");
-      std::memcpy(got.data(), ctx.buffer_contents(yub), got.size() * 4);
-      close_enough(got.data(), ref_u.data(), got.size(), 1e-4,
-                   "amg_moe_gateup_q4k up");
+      close_enough(got.data(), ref_act.data(), got.size(), 1e-4,
+                   "amg_moe_gateup_q4k (fused swiglu)");
       CHECK(run("amg_moe_down_q6k", {d6b, ab, idb, yd6},
                 {{&ku, 4}, {&ku, 4}, {&ns, 4}, {&slice_d, 8}},
                 uint64_t((n_slots * k + 1) / 2) * 64, 64));
@@ -801,7 +802,7 @@ int main() {
         ctx.buffer_release(tb2);
         ctx.buffer_release(yb2);
       }
-      for (uint64_t b : {gb, ub, d6b, d4b, xb, ab, idb, ygb, yub, yd6, yd4}) {
+      for (uint64_t b : {gb, ub, d6b, d4b, xb, ab, idb, ygb, yd6, yd4}) {
         ctx.buffer_release(b);
       }
     }
@@ -1126,12 +1127,14 @@ int main() {
         const uint8_t *b = static_cast<const uint8_t *>(p);
         return std::vector<uint8_t>(b, b + n);
       };
+      uint32_t rpg2 = 2;
       const double t_gu = bench_moe("amg_moe_gateup_q4k", [&](std::vector<amg::KernelDispatch> &q) {
         q.push_back(amg::KernelDispatch{"amg_moe_gateup_q4k",
-                                        {wg, wg, xg, idb, yg, yg},
+                                        {wg, wg, xg, idb, yg},
                                         {},
                                         {bytes_arg(&kg, 4), bytes_arg(&rg, 4),
-                                         bytes_arg(&ns, 4), bytes_arg(&slice_g, 8)},
+                                         bytes_arg(&ns, 4), bytes_arg(&slice_g, 8),
+                                         bytes_arg(&rpg2, 4)},
                                         uint64_t((n_slots * rows_gu + 1) / 2) * 64, 64});
       });
       const double t_dn = bench_moe("amg_moe_down_q6k", [&](std::vector<amg::KernelDispatch> &q) {
