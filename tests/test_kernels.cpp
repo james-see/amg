@@ -118,7 +118,7 @@ int main() {
       "amg_dequant_q8_0", "amg_dequant_q4_k", "amg_dequant_q6_k",
       "amg_gemv_q8_0", "amg_gemv_q4_k", "amg_gemv_q6_k",
       "amg_gemm_q8_0_m", "amg_gemm_q4_k_m", "amg_gemm_q6_k_m",
-      "amg_gemv_f16", "amg_gemm_f16_m", "amg_gemv_q4_k_pre", "amg_gemv_f32",
+      "amg_gemv_f16", "amg_gemm_f16_m", "amg_gemv_q4_k_pre", "amg_gemv_q4_k_acc_pre", "amg_gemv_qkv_pre", "amg_moe_gateup_q4k_pre", "amg_moe_down_q4k_pre", "amg_gemm_q4_k_m_pre", "amg_gemv_f32",
       "amg_moe_topk_f32", "amg_moe_gateup_q4k", "amg_moe_down_q6k", "amg_moe_down_q4k", "amg_moe_combine",
       "amg_rmsnorm_f32", "amg_rope_neox_f32", "amg_swiglu_f32", "amg_qknorm_rope_f32", "amg_attn_flash_f32", "amg_gemv_qkv", "amg_gemv_q4_k_acc",
       "amg_add_f32", "amg_rmsnorm_multi_f32", "amg_attn_gqa_simple_f32",
@@ -1281,6 +1281,20 @@ int main() {
             CHECK(run("amg_gemv_q4_k_pre", {wbp, xbp, ybp},
                       {{&kq32, 4}, {&rq8b, 4}},
                       uint64_t((8 + 1) / 2) * 64, 64));
+            /* offset-bound variant: mimic the model's arena offset binding */
+            {
+              const uint64_t off = 4096;
+              std::vector<float> got8(8, 0);
+              CHECK(ctx.kernel_run_1d("amg_gemv_q4_k_pre", {wbp, xbp, ybp},
+                                      {off, off, off},
+                                      {{&kq32, 4}, {&rq8b, 4}},
+                                      uint64_t((8 + 1) / 2) * 64, 64, &err));
+              std::memcpy(got8.data(),
+                          static_cast<const uint8_t *>(ctx.buffer_contents(ybp)) + off,
+                          8 * 4);
+              close_enough(got8.data(), ref.data(), 8, 1e-4,
+                           "amg_gemv_q4_k_pre (offset-bound)");
+            }
             std::memcpy(got.data(), ctx.buffer_contents(ybp), 8 * 4);
             close_enough(got.data(), ref.data(), 8, 1e-4,
                          "amg_gemv_q4_k_pre (8 rows)");

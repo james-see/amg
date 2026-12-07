@@ -1956,3 +1956,220 @@ kernel void amg_gemv_q4_k_pre(const device uint8_t *w [[buffer(0)]],
     if (lsid == 0) y[row] = total;
 }
 
+
+/* ---- P3.2 pre-decoded q4_k: the rest of the family ------------------------
+ * All read the repack_row_pre12 layout: per row [scales: nb*64B (16 fp32,
+ * (d*s, d*mn) per sub-block pair)][qs: nb*128B], stride nb*192. Per chunk:
+ * ONE 16B scale load = (d1, mm1, d2, mm2); zero decode ALU. */
+
+/* one chunk's (lo, hi) sub-dots against x; scale via the 16B pre load. */
+inline float2 pre12_chunk(const device uint8_t *rb, const device uint8_t *nib,
+                          const device float *x, uint c) {
+    const uint b = c >> 3;
+    const uint w8 = c & 7;
+    const uint gg = w8 >> 1;
+    const uint hlf = w8 & 1;
+    const float4 scv = as_type<float4>(
+        *reinterpret_cast<const device uint4 *>(rb + (size_t)b * 64 +
+                                                 (size_t)gg * 16));
+    const float d1 = scv.x, mm1 = scv.y, d2 = scv.z, mm2 = scv.w;
+    const device uint8_t *q4 = nib + (size_t)b * 128 + (size_t)w8 * 16;
+    const device float *xlo = x + (size_t)(256 * b + 64 * gg + 16 * hlf);
+    const device float *xhi = xlo + 32;
+    float lo = 0.0f, hi = 0.0f;
+    for (uint i = 0; i < 16; ++i) {
+        lo += (d1 * float(q4[i] & 0xF) - mm1) * xlo[i];
+        hi += (d2 * float(q4[i] >> 4) - mm2) * xhi[i];
+    }
+    return float2(lo, hi);
+}
+
+/* full-row dual-acc dot on the pre12 layout; returns the row total. */
+inline float pre12_row_dot(const device uint8_t *rb, uint nchunks, uint lsid,
+                           const device float *x) {
+    const uint nb = nchunks / 8;
+    const device uint8_t *nib = rb + (size_t)nb * 64;
+    float acc0 = 0.0f, acc1 = 0.0f;
+    for (uint c = lsid; c < nchunks; c += 64) {
+        const float2 t0 = pre12_chunk(rb, nib, x, c);
+        acc0 += t0.x + t0.y;
+        if (c + 32 < nchunks) {
+            const float2 t1 = pre12_chunk(rb, nib, x, c + 32);
+            acc1 += t1.x + t1.y;
+        }
+    }
+    return simd_sum(acc0 + acc1);
+}
+
+/* o-projection: y[row] += dot (residual accumulate, pre12 layout). */
+kernel void amg_gemv_q4_k_acc_pre(const device uint8_t *w [[buffer(0)]],
+                                  const device float *x [[buffer(1)]],
+                                  device float *y [[buffer(2)]],
+                                  constant uint32_t &k [[buffer(3)]],
+                                  constant uint32_t &n_rows [[buffer(4)]],
+                                  uint gid [[thread_position_in_grid]],
+                                  uint lane [[thread_position_in_threadgroup]],
+                                  uint lsid [[thread_index_in_simdgroup]]) {
+    const uint row = (gid / 64) * 2 + ((gid % 64) / 32);
+    if (row >= n_rows) return;
+    const uint nchunks = (k / 256) * 8;
+    const float t = pre12_row_dot(w + (size_t)row * (k / 256) * 192,
+                                  nchunks, lsid, x);
+    if (lsid == 0) y[row] += t;
+}
+
+/* fused q/k/v gemv (q/k pre12 q4_k + v q6_k), pre layout for q/k. */
+kernel void amg_gemv_qkv_pre(const device uint8_t *wq [[buffer(0)]],
+                             const device uint8_t *wk [[buffer(1)]],
+                             const device uint8_t *wv [[buffer(2)]],
+                             const device float *x [[buffer(3)]],
+                             device float *yq [[buffer(4)]],
+                             device float *yk [[buffer(5)]],
+                             device float *yv [[buffer(6)]],
+                             constant uint32_t &k_len [[buffer(7)]],
+                             constant uint32_t &rows_q [[buffer(8)]],
+                             constant uint32_t &rows_k [[buffer(9)]],
+                             constant uint32_t &rows_v [[buffer(10)]],
+                             uint gid [[thread_position_in_grid]],
+                             uint lane [[thread_position_in_threadgroup]],
+                             uint lsid [[thread_index_in_simdgroup]]) {
+    const uint g = (gid / 64) * 2 + ((gid % 64) / 32);
+    if (g >= rows_q + rows_k + rows_v) return;
+    const uint nchunks = (k_len / 256) * 8;
+    if (g < rows_q) {
+        const float t = pre12_row_dot(wq + (size_t)g * (k_len / 256) * 192,
+                                      nchunks, lsid, x);
+        if (lsid == 0) yq[g] = t;
+    } else if (g < rows_q + rows_k) {
+        const uint r = g - rows_q;
+        const float t = pre12_row_dot(wk + (size_t)r * (k_len / 256) * 192,
+                                      nchunks, lsid, x);
+        if (lsid == 0) yk[r] = t;
+    } else {
+        const uint r = g - rows_q - rows_k;
+        const float t = moe_q6k_row_dot(wv + (size_t)r * (k_len / 256) * 224,
+                                        x, (k_len / 256) * 4, lsid);
+        if (lsid == 0) yv[r] = t;
+    }
+}
+
+/* MoE gate/up + swiglu epilogue for the top-k experts, pre12 layout. */
+kernel void amg_moe_gateup_q4k_pre(const device uint8_t *gw [[buffer(0)]],
+                                   const device uint8_t *uw [[buffer(1)]],
+                                   const device float *x [[buffer(2)]],
+                                   const device int32_t *ids [[buffer(3)]],
+                                   device float *yact [[buffer(4)]],
+                                   constant uint32_t &k [[buffer(5)]],
+                                   constant uint32_t &rows [[buffer(6)]],
+                                   constant uint32_t &n_slots [[buffer(7)]],
+                                   constant uint64_t &slice_stride [[buffer(8)]],
+                                   constant uint32_t &rpg [[buffer(9)]],
+                                   uint gid [[thread_position_in_grid]],
+                                   uint lane [[thread_position_in_threadgroup]],
+                                   uint lsid [[thread_index_in_simdgroup]]) {
+    const uint g = (gid / (rpg * 32)) * rpg + ((gid % (rpg * 32)) / 32);
+    if (g >= n_slots * rows) return;
+    const uint slot = g / rows;
+    const uint row = g % rows;
+    const uint64_t expert = uint64_t(ids[slot]);
+    const uint nb = k / 256;
+    const uint nchunks = nb * 8;
+    const size_t row_off = expert * slice_stride + (size_t)row * nb * 192;
+    const device uint8_t *gnib = gw + row_off + (size_t)nb * 64;
+    const device uint8_t *unib = uw + row_off + (size_t)nb * 64;
+    float a0g = 0.0f, a1g = 0.0f, a0u = 0.0f, a1u = 0.0f;
+    for (uint c = lsid; c < nchunks; c += 64) {
+        {
+            const float2 tg = pre12_chunk(gw + row_off, gnib, x, c);
+            const float2 tu = pre12_chunk(uw + row_off, unib, x, c);
+            a0g += tg.x + tg.y;
+            a0u += tu.x + tu.y;
+        }
+        if (c + 32 < nchunks) {
+            const float2 tg = pre12_chunk(gw + row_off, gnib, x, c + 32);
+            const float2 tu = pre12_chunk(uw + row_off, unib, x, c + 32);
+            a1g += tg.x + tg.y;
+            a1u += tu.x + tu.y;
+        }
+    }
+    const float tg = simd_sum(a0g + a1g);
+    const float tu = simd_sum(a0u + a1u);
+    if (lsid == 0) {
+        yact[(size_t)slot * rows + row] = tu * (tg / (1.0f + exp(-tg)));
+    }
+}
+
+/* MoE down gemv (q4_k experts, pre12 layout), per-slot x. */
+kernel void amg_moe_down_q4k_pre(const device uint8_t *w [[buffer(0)]],
+                                 const device float *x [[buffer(1)]],
+                                 const device int32_t *ids [[buffer(2)]],
+                                 device float *y [[buffer(3)]],
+                                 constant uint32_t &k [[buffer(4)]],
+                                 constant uint32_t &rows [[buffer(5)]],
+                                 constant uint32_t &n_slots [[buffer(6)]],
+                                 constant uint64_t &slice_stride [[buffer(7)]],
+                                 uint gid [[thread_position_in_grid]],
+                                 uint lane [[thread_position_in_threadgroup]],
+                                 uint lsid [[thread_index_in_simdgroup]]) {
+    const uint g = (gid / 64) * 2 + ((gid % 64) / 32);
+    if (g >= n_slots * rows) return;
+    const uint slot = g / rows;
+    const uint row = g % rows;
+    const uint64_t expert = uint64_t(ids[slot]);
+    const uint nb = k / 256;
+    const device float *xs = x + (size_t)slot * k;
+    const size_t row_off = expert * slice_stride + (size_t)row * nb * 192;
+    const float t = pre12_row_dot(w + row_off, nb * 8, lsid, xs);
+    if (lsid == 0) y[(size_t)slot * rows + row] = t;
+}
+
+/* M-batched gemv (spec-decode verify) on the pre12 layout; per-lane M
+ * accumulators, one x walk per chunk feeding all M. */
+kernel void amg_gemm_q4_k_m_pre(const device uint8_t *w [[buffer(0)]],
+                                const device float *x [[buffer(1)]],
+                                device float *y [[buffer(2)]],
+                                constant uint32_t &k [[buffer(3)]],
+                                constant uint32_t &n_rows [[buffer(4)]],
+                                constant uint32_t &m_count [[buffer(5)]],
+                                uint gid [[thread_position_in_grid]],
+                                uint lane [[thread_position_in_threadgroup]],
+                                uint lsid [[thread_index_in_simdgroup]]) {
+    const uint row = (gid / 64) * 2 + ((gid % 64) / 32);
+    if (row >= n_rows) return;
+    const uint nb = k / 256;
+    const uint nchunks = nb * 8;
+    const device uint8_t *rb = w + (size_t)row * nb * 192;
+    const device uint8_t *nib = rb + (size_t)nb * 64;
+    float acc[kGemmMaxM] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    for (uint c = lsid; c < nchunks; c += 32) {
+        const uint b = c >> 3;
+        const uint w8 = c & 7;
+        const uint gg = w8 >> 1;
+        const uint hlf = w8 & 1;
+        const float4 scv = as_type<float4>(
+            *reinterpret_cast<const device uint4 *>(rb + (size_t)b * 64 +
+                                                     (size_t)gg * 16));
+        const float d1 = scv.x, mm1 = scv.y, d2 = scv.z, mm2 = scv.w;
+        const device uint4 *q4v = reinterpret_cast<const device uint4 *>(
+            nib + (size_t)b * 128 + (size_t)w8 * 16);
+        const uint4 q = q4v[0];
+        const uint qgc[4] = {q.x, q.y, q.z, q.w};
+        const uint xb = 256 * b + 64 * gg + 16 * hlf;
+        #pragma unroll
+        for (uint j = 0; j < 4; ++j) {
+            float4 wlo, whi;
+            nib4(qgc[j], d1, mm1, d2, mm2, wlo, whi);
+            for (uint m = 0; m < m_count; ++m) {
+                const device float4 *xl = reinterpret_cast<const device float4 *>(
+                    x + (size_t)m * k + xb + j * 4);
+                const device float4 *xh = xl + 8;
+                acc[m] += dot(wlo, xl[0]) + dot(whi, xh[0]);
+            }
+        }
+    }
+    for (uint m = 0; m < m_count; ++m) {
+        const float total = simd_sum(acc[m]);
+        if (lsid == 0) y[(size_t)m * n_rows + row] = total;
+    }
+}
+

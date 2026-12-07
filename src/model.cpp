@@ -81,7 +81,11 @@ bool ModelGraph::build(const GgufFile &f, const ModelHyperparams &hp, std::strin
     const uint64_t k = info.dims.empty() ? 0 : info.dims[0];
     const uint64_t rows = info.dims.size() < 2 ? 1 : info.dims[1];
     const uint64_t exps = info.dims.size() < 3 ? 1 : info.dims[2];
-    const uint64_t rp = amg::repacked_row_bytes(info.type, k);
+    /* q4_k (type 12) uses the P3.2 PRE-DECODED layout (scales as ready
+     * fp32); everything else keeps the P2 repack. */
+    const uint64_t rp = info.type == 12
+        ? amg::repacked_pre_row_bytes_12(k)
+        : amg::repacked_row_bytes(info.type, k);
     r.nbytes = rp ? rp * rows * exps : info.data_size;
     r.src = f.tensor_data(info);
     if (!info.data_size || !r.src) {
@@ -189,14 +193,21 @@ uint64_t ModelGraph::repack(uint8_t *dst_base, std::string *err) const {
       default: break;
     }
     const uint64_t raw_stride = k / belem * bbytes;
-    const uint64_t rep_stride = amg::repacked_row_bytes(t.ggml_type, k);
+    const bool pre12 = t.ggml_type == 12;
+    const uint64_t rep_stride = pre12
+        ? amg::repacked_pre_row_bytes_12(k)
+        : amg::repacked_row_bytes(t.ggml_type, k);
     /* expert slices are expert-major in both layouts */
     const uint64_t raw_slice = raw_stride * rows;
     const uint64_t rep_slice = (rep_stride ? rep_stride : raw_stride) * rows;
     for (uint64_t e = 0; e < exps; ++e) {
       const uint8_t *esrc = t.src + e * raw_slice;
       uint8_t *edst = dst + e * rep_slice;
-      if (rep_stride) {
+      if (pre12) {
+        for (uint64_t r = 0; r < rows; ++r) {
+          amg::repack_row_pre12(esrc + r * raw_stride, edst + r * rep_stride, k);
+        }
+      } else if (rep_stride) {
         for (uint64_t r = 0; r < rows; ++r) {
           repack_row(t.ggml_type, esrc + r * raw_stride, edst + r * rep_stride, k);
         }
@@ -234,7 +245,10 @@ bool ModelGraph::verify(const uint8_t *dst_base, std::string *err) const {
       default: return true;
     }
     const uint64_t raw_stride = k / belem * bbytes;
-    const uint64_t rep_stride = repacked_row_bytes(t.ggml_type, k);
+    const bool pre12 = t.ggml_type == 12;
+    const uint64_t rep_stride = pre12
+        ? repacked_pre_row_bytes_12(k)
+        : repacked_row_bytes(t.ggml_type, k);
     std::vector<float> a(k), b(k);
     /* sample experts (0, mid, last) x rows (0, mid, last) */
     const uint64_t es[] = {0, exps / 2, exps - 1};
@@ -249,7 +263,9 @@ bool ModelGraph::verify(const uint8_t *dst_base, std::string *err) const {
         const uint8_t *rep =
             dst_base + t.arena_offset + rep_slice + r * (rep_stride ? rep_stride : raw_stride);
         if (!dequant_row(t.ggml_type, raw, k, a.data())) return false;
-        if (rep_stride) {
+        if (pre12) {
+          dequant_row_repacked_pre12(rep, k, b.data());
+        } else if (rep_stride) {
           dequant_row_repacked(t.ggml_type, rep, k, b.data());
         } else {
           dequant_row(t.ggml_type, rep, k, b.data());

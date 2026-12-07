@@ -221,7 +221,7 @@ bool forward_once(const ModelGraph &g, const ModelHyperparams &hp,
     const char *kname;
     switch (w->ggml_type) {
       case 8: kname = "amg_gemv_q8_0"; break;
-      case 12: kname = "amg_gemv_q4_k"; break;
+      case 12: kname = "amg_gemv_q4_k_pre"; break; /* P3.2 pre-decoded */
       case 14: kname = "amg_gemv_q6_k"; break;
       case 1: kname = "amg_gemv_f16"; break; /* raw pass-through rows */
       default:
@@ -288,7 +288,7 @@ bool forward_once(const ModelGraph &g, const ModelHyperparams &hp,
       const uint32_t rows_k = uint32_t(attn_k->dims[1]);
       const uint32_t rows_v = uint32_t(attn_v->dims[1]);
       const uint32_t qkv_k = uint32_t(attn_q->dims[0]);
-      push("amg_gemv_qkv", {aid, aid, aid, aid, aid, aid, aid},
+      push("amg_gemv_qkv_pre", {aid, aid, aid, aid, aid, aid, aid},
            {W + attn_q->arena_offset, W + attn_k->arena_offset,
             W + attn_v->arena_offset, A + L.h, A + L.q, A + L.k, A + L.v},
            {bytes(&qkv_k, 4), bytes(&rows_q, 4), bytes(&rows_k, 4),
@@ -336,7 +336,7 @@ bool forward_once(const ModelGraph &g, const ModelHyperparams &hp,
     if (attn_o->ggml_type == 12) {
       const uint32_t o_k = uint32_t(attn_o->dims[0]);
       const uint32_t o_rows = uint32_t(attn_o->dims[1]);
-      push("amg_gemv_q4_k_acc", {aid, aid, aid},
+      push("amg_gemv_q4_k_acc_pre", {aid, aid, aid},
            {W + attn_o->arena_offset, A + L.attn, A + L.x},
            {bytes(&o_k, 4), bytes(&o_rows, 4)},
            uint64_t((o_rows + 1) / 2) * 64, 64);
@@ -377,9 +377,11 @@ bool forward_once(const ModelGraph &g, const ModelHyperparams &hp,
       const uint32_t n_expert = hp.expert_count;
       const uint32_t slots_rows = topk * effn;
       const uint64_t gate_slice = uint64_t(effn) *
-          amg::repacked_row_bytes(gate_exps->ggml_type, hidden32);
+          amg::repacked_pre_row_bytes_12(hidden32);
       const uint64_t down_slice = uint64_t(hidden32) *
-          amg::repacked_row_bytes(down_exps->ggml_type, effn);
+          (down_exps->ggml_type == 14
+               ? amg::repacked_row_bytes(14, effn)
+               : amg::repacked_pre_row_bytes_12(effn));
       /* router: cooperative F32 gemv -> logits, then top-k + renorm */
       push("amg_gemv_f32", {aid, aid, aid},
            {W + gate_inp->arena_offset, A + L.h, A + L.moe_rlogits},
@@ -396,7 +398,7 @@ bool forward_once(const ModelGraph &g, const ModelHyperparams &hp,
           return e && e[0] == '1' ? 1u : 2u;
         }();
         const uint32_t gate_group = gate_rpg * 32;
-        push("amg_moe_gateup_q4k", {aid, aid, aid, aid, aid},
+        push("amg_moe_gateup_q4k_pre", {aid, aid, aid, aid, aid},
              {W + gate_exps->arena_offset, W + up_exps->arena_offset, A + L.h,
               A + L.moe_ids, A + L.moe_act},
              {bytes(&hidden32, 4), bytes(&effn, 4), bytes(&topk, 4),
@@ -408,7 +410,7 @@ bool forward_once(const ModelGraph &g, const ModelHyperparams &hp,
       /* down gemv per slot (per-slot activations) */
       const uint32_t down_rows = topk * hidden32;
       const char *down_kernel =
-          down_exps->ggml_type == 14 ? "amg_moe_down_q6k" : "amg_moe_down_q4k";
+          down_exps->ggml_type == 14 ? "amg_moe_down_q6k" : "amg_moe_down_q4k_pre";
       push(down_kernel, {aid, aid, aid, aid},
            {W + down_exps->arena_offset, A + L.moe_act, A + L.moe_ids,
             A + L.moe_outs},
@@ -444,6 +446,56 @@ bool forward_once(const ModelGraph &g, const ModelHyperparams &hp,
       /* Snapshots need per-step completion; fall back to batched-with-sync
        * by flushing the queue here (fwdcmp debug mode only). */
       if (!ctx.kernel_run_batch(q, err)) return false;
+      if (debug_dump() && l == 0) {
+        {
+          /* dump ffn_gate arena row-0: expect fp32 (d*s, d*mn) pairs */
+          const TensorRef *fg2 = g.find("blk.0.ffn_gate.weight");
+          const float *sc0 = reinterpret_cast<const float *>(
+              arena + W + fg2->arena_offset);
+          std::fprintf(stderr, "  P fg scales: [%g %g %g %g] off=%llu\n",
+                       sc0[0], sc0[1], sc0[2], sc0[3],
+                       (unsigned long long)fg2->arena_offset);
+          /* expected: dequant row 0 and take block-0 sub-block products */
+          std::vector<float> wrow(hp.embedding_length);
+          dequant_row(12, fg2->src, hp.embedding_length, wrow.data());
+          std::fprintf(stderr, "  P fg wrow[0..3]: [%g %g %g %g]\n", wrow[0],
+                       wrow[1], wrow[2], wrow[3]);
+          /* expected gate[0]: dot(wrow, h) with the POST-attention h */
+          const float *h0 =
+              reinterpret_cast<const float *>(arena + A + L.h);
+          double dot = 0.0;
+          for (uint32_t i = 0; i < hp.embedding_length; ++i) {
+            dot += double(wrow[i]) * double(h0[i]);
+          }
+          std::fprintf(stderr, "  P fg expected gate[0]=%g (h max %g)\n", dot,
+                       double(std::fabs(h0[0])));
+        }
+        {
+          const TensorRef *an2 = g.find("blk.0.attn_norm.weight");
+          std::fprintf(stderr, "  P attn_norm: off=%llu  [%g %g %g %g]\n",
+                       (unsigned long long)an2->arena_offset,
+                       double(*reinterpret_cast<const float *>(
+                           arena + W + an2->arena_offset + 0)),
+                       double(*reinterpret_cast<const float *>(
+                           arena + W + an2->arena_offset + 4)),
+                       double(*reinterpret_cast<const float *>(
+                           arena + W + an2->arena_offset + 8)),
+                       double(*reinterpret_cast<const float *>(
+                           arena + W + an2->arena_offset + 12)));
+          dbg("P x@pre", arena, A + L.x, hp.embedding_length);
+        }
+        dbg("P h@0", arena, A + L.h, hp.embedding_length);
+        dbg("P q@0", arena, A + L.q, uint64_t(hp.head_count) * hp.head_dim());
+        dbg("P k@0", arena, A + L.k, uint64_t(hp.head_count_kv) * hp.head_dim());
+        dbg("P attn@0", arena, A + L.attn, uint64_t(hp.head_count) * hp.head_dim());
+        dbg("P o@0", arena, A + L.o, hp.embedding_length);
+        dbg("P x@0", arena, A + L.x, hp.embedding_length);
+        dbg("P gate@0", arena, A + L.gate, hp.feed_forward_length);
+        dbg("P up@0", arena, A + L.up, hp.feed_forward_length);
+        dbg("P act@0", arena, A + L.act, hp.feed_forward_length);
+        const uint32_t nq32 = hp.head_count, nkv32 = hp.head_count_kv;
+        dbg("P qn@0", arena, A + L.q, uint64_t(nq32) * hp.head_dim());
+      }
       q.clear();
       snap->emplace_back(reinterpret_cast<const float *>(arena + A + L.x),
                          reinterpret_cast<const float *>(arena + A + L.x) + hp.embedding_length);
@@ -456,7 +508,6 @@ bool forward_once(const ModelGraph &g, const ModelHyperparams &hp,
   if (!out_norm || !out_head) return fail("missing final tensors");
   rmsnorm(out_norm, L.x, L.norm);
   if (!gemv(out_head, L.norm, L.logits)) return false;
-
   Q->built = !snap;
   } /* queue build */
 
@@ -519,9 +570,18 @@ bool forward_once(const ModelGraph &g, const ModelHyperparams &hp,
       }
     }
     (void)g;
+    if (debug_dump()) {
+      dbg("f norm", arena, A + L.norm, hp.embedding_length);
+      dbg("f logits", arena, A + L.logits, 64);
+    }
     return ok;
   }
-  return ctx.kernel_run_batch(q, err);
+  const bool ok = ctx.kernel_run_batch(q, err);
+  if (debug_dump()) {
+    dbg("f norm", arena, A + L.norm, hp.embedding_length);
+    dbg("f logits", arena, A + L.logits, 64);
+  }
+  return ok;
 }
 
 int32_t greedy_argmax(const uint8_t *arena, const ForwardLayout &L,
@@ -589,6 +649,16 @@ bool forward_batch(const ModelGraph &g, const ModelHyperparams &hp,
     }
   }
 
+  if (debug_dump()) {
+    const float *bxp = reinterpret_cast<const float *>(arena + L.act_base + L.bx);
+    double mx = 0.0;
+    for (uint32_t i = 0; i < m_count * hp.embedding_length; ++i) {
+      mx = std::max(mx, std::fabs(double(bxp[i])));
+    }
+    std::fprintf(stderr, "  batch embed: max|x|=%g [%g %g %g]\n", mx, bxp[0],
+                 bxp[1], bxp[2]);
+  }
+
   std::vector<amg::KernelDispatch> q;
   q.reserve(size_t(hp.block_count) * 16 + 8);
   auto push = [&](const char *name, std::vector<uint64_t> bufs,
@@ -643,7 +713,7 @@ bool forward_batch(const ModelGraph &g, const ModelHyperparams &hp,
     if (gemv_swap && m_count == 1) {
       switch (w->ggml_type) {
         case 8: kname = "amg_gemv_q8_0"; break;
-        case 12: kname = "amg_gemv_q4_k"; break;
+        case 12: kname = "amg_gemv_q4_k_pre"; break;
         case 14: kname = "amg_gemv_q6_k"; break;
         case 1: kname = "amg_gemv_f16"; break;
         default: return fail("unsupported gemv type");
