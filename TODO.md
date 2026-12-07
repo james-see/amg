@@ -7,47 +7,49 @@ the same work. Phase history and prior measurements: [`project-plan.md`](project
 
 ## P3.2 — close the 30B decode gap (in progress)
 
-Current honest number: **90.9 tok/s / 10.52 ms per token** (post top-k fix).
-Target: 131.8 / 7.6 ms. Step shape at that point: attention ~4.3 ms,
-MoE ~6.6 ms, ~1.7 GB active traffic (~7 ms at the 4B's 250 GB/s).
+Current honest number: **~100 tok/s / 9.9 ms per token** (quiet machine,
+stable across 3 runs). Target: 131.8 / 7.6 ms. Remaining gap: **2.3 ms**.
+Step shape: attention ~4.2 ms, MoE ~6.3 ms (parts overlap the full slightly).
 
-Landed (correctness-gated, perf noted):
+Landed (all correctness-gated: ctest, fwdcmp both models, goldens):
 
-1. ~~fused per-head qknorm + rope~~ — 14.26 → 14.06 ms (small but free).
-2. ~~flash-decode attention~~ — attention part 4.59 → 4.28 ms (the 3 fused
-   kernels were cheaper than estimated; dispatch-count math said 1.5–2 ms).
-3. ~~parallel router top-k~~ — **the big find**: the one-thread-serial top-k
-   cost ~80 µs/call = 3.8 ms/token (second-biggest cost in the step).
-   Selection on raw logits (softmax is monotonic; the full-128 sum cancels
-   in the renorm) → 6 µs/call → 68.6 → **90.9 tok/s**.
-4. ~~qkv fusion + o-acc + combine-acc~~ — landed + gated; **perf delta
-   pending** (see measurement incident below).
+1. qknorm+rope fusion (14.26 → 14.06 ms, free).
+2. Flash-decode attention (scores/softmax/av in one dispatch; attention
+   part 4.59 → 4.28 ms).
+3. **Parallel router top-k** — the one-thread-serial version cost
+   ~80 µs/call = 3.8 ms/token. Raw-logit selection (softmax monotonic,
+   the full-128 sum cancels) → 6 µs/call → 68.6 → 90.9 tok/s.
+4. qkv fusion + o-acc + combine-acc epilogues.
+5. Swiglu fused into the gateup epilogue.
+6. **Pre-decoded q4_k scales (pre12)**: the scale decode (2×h2f + 2× 6-bit
+   extract per 16B chunk) was THE bottleneck — probe ladder: contig+hdr
+   ~250 vs no-hdr ~460 GB/s. Layout: 16 fp32 products/block, +33% bytes,
+   ~494 vs 348 GB/s on a 56MB working set → **90.9 → 98.8 tok/s**.
+7. Pre-decoded q6_k scales (pre14): probe said 423 → 607 GB/s, but at
+   model scale the +14% bytes offset the rate win — **neutral on the 30B,
+   ~3% regression on the q6_k-heavy 4B**. Kept for uniformity; the
+   repack-lever well is now DRY (both quant types decode-free).
 
-Pending measurement (blocked on GPU recovery):
+Remaining levers for the last 2.3 ms (in expected-value order):
 
-- The 2026-12-05 measurement incident: two concurrent 30B processes
-  deadlocked the GPU; SIGKILLing them wedged it at 20–80× slowdown
-  (selftest canary 3.95 ms vs <0.5 healthy). Every number after that is
-  garbage — including an apparent "3.1 tok/s regression" that was the sick
-  GPU, not the code. **After reboot: `amg bench --selftest` first (canary),
-  then re-bench 4B + 30B for the real fusion numbers.**
-- `AMG_GATEUP_RPG` A/B (32- vs 64-thread gateup groups) — never completed;
-  the micro-bench for it also needs the rpg arg added to stay honest.
-
-Kernel-rate work after that:
-
-5. **Expert gate/up gemv**: 155–209 GB/s in-queue vs down's 279. Target
-   ~230+ → ~1.5 ms/token.
-6. **Attention gemv rates** (~114 GB/s average): verify q/o gemv rates with
-   the 48-deep harness; the k/v matrices may just want the qkv fusion's
-   batching (already landed, pending measurement).
-7. **rmsnorm-into-gemv fusion** (pre-pass scale + inline w-multiply):
+8. **ICB pre-encoding** — ~500 dispatches/step × ~2 µs of
+   launch/completion overhead ≈ 1 ms/token. Encode the queue once into
+   indirect command buffers; position scalars move into a small constants
+   buffer patched per token. This is the plan's original endgame (the
+   ForwardQueue is documented as "the stepping stone to P4's fully
+   pre-encoded ICB"). Medium effort, biggest single win left.
+9. **rmsnorm-into-gemv fusion** (pre-pass scale + inline w-multiply):
    ~6 µs × 2 norms × 48 layers ≈ 0.6 ms/token.
+10. **Dispatch-gap audit**: attention runs 6 dispatches/layer for ~87 µs
+    (content ≈ 70 µs); MoE 5 for ~131 µs (content ≈ 115 µs) — the gaps
+    are ~10 µs/layer total ≈ 0.5 ms/token that fusions 8-9 mostly absorb.
 
-Gates after each step: ctest, fwdcmp (4B + 30B), golden (4B 5/5; 30B 4/5 +
-the documented Moon tie), then a cool-machine `bench --decode`.
-Measurement discipline: **one 30B process at a time; `amg bench --selftest`
-as the GPU canary before trusting anything; back-to-back A/B only.**
+Measurement discipline: one 30B process at a time, EVER; the selftest
+canary (~3.7 ms round-trip is THIS machine's healthy baseline; the 48-deep
+micro-bench is the fine-grained canary: ~19 µs qkv = healthy, 700+ µs =
+wedged); never bench during post-reboot Spotlight reindexing (load avg
+>5 = garbage numbers; GPU-time % < 90 = CPU-starved, wall numbers are
+meaningless); back-to-back A/B only, all numbers = median of ≥3.
 
 Exit: **≥ 131.8 tok/s raw on 30B-A3B** (llama.cpp tg128 baseline), measured
 on a cool machine.
