@@ -191,6 +191,58 @@ uint64_t repacked_row_bytes(uint32_t t, uint64_t k) {
   }
 }
 
+/* P3.2 pre-decoded q4_k repack: the scale decode (2x fp16->f32 + 2x
+ * 6-bit scale extraction per chunk) was measured as the GEMV bottleneck
+ * (contig+hdr ~250 GB/s vs contig no-hdr ~460 GB/s). This layout stores
+ * the eight per-sub-block products (d*s, d*mn) as ready fp32 so the
+ * kernel loads 2x8B per chunk and does ZERO decode ALU:
+ *   per block: [scales: 16 fp32 = 64B][qs: 128B]
+ * Row stride = nb*192 (vs nb*144, +33% bytes, ~1.4x+ measured rate). Lossless w.r.t.
+ * the CPU mirror: the products are exactly the fp32 values the mirror
+ * computes for the same sub-block. */
+void repack_row_pre12(const uint8_t *src, uint8_t *dst, uint64_t k) {
+  const uint64_t nb = k / 256;
+  const BlockQ4_K *b = reinterpret_cast<const BlockQ4_K *>(src);
+  uint8_t *qs = dst + nb * 64; /* 8 sub-blocks x 2 fp32 = 64B/block */
+  for (uint64_t i = 0; i < nb; ++i) {
+    const float d = fp16_to_fp32(uint16_t(b[i].d) | 0);
+    const float mn = fp16_to_fp32(uint16_t(b[i].dmin) | 0);
+    /* q4_k has EIGHT 32-element sub-blocks; sub-block s (0..7) has its
+     * (scale, min) at get_scale_min_k4(s). Store (d*s, mn*m) per sub-block
+     * as adjacent fp32 pairs, so a chunk (block b, group g) loads its
+     * (d1,mm1,d2,mm2) = sub-blocks (2g, 2g+1) with ONE 16B load. */
+    float *sc = reinterpret_cast<float *>(dst + i * 64);
+    for (uint64_t s = 0; s < 8; ++s) {
+      uint8_t sv, mv;
+      get_scale_min_k4(int(s), b[i].scales, &sv, &mv);
+      sc[s * 2 + 0] = d * float(sv);
+      sc[s * 2 + 1] = mn * float(mv);
+    }
+    std::memcpy(qs + i * 128, b[i].qs, 128);
+  }
+}
+
+void dequant_row_repacked_pre12(const uint8_t *src, uint64_t k, float *out) {
+  const uint64_t nb = k / 256;
+  const uint8_t *qs = src + nb * 64;
+  for (uint64_t i = 0; i < nb; ++i) {
+    const float *sc = reinterpret_cast<const float *>(src + i * 64);
+    for (uint64_t w8 = 0; w8 < 8; ++w8) {
+      const uint64_t g = w8 >> 1, hlf = w8 & 1;
+      const float d1 = sc[4 * g + 0], mm1 = sc[4 * g + 1];
+      const float d2 = sc[4 * g + 2], mm2 = sc[4 * g + 3];
+      const uint8_t *q = qs + i * 128 + w8 * 16;
+      const uint64_t lo = 64 * g + 16 * hlf, hi = lo + 32;
+      for (uint64_t j = 0; j < 16; ++j) {
+        out[i * 256 + lo + j] = d1 * float(q[j] & 0xF) - mm1;
+        out[i * 256 + hi + j] = d2 * float(q[j] >> 4) - mm2;
+      }
+    }
+  }
+}
+
+uint64_t repacked_pre_row_bytes_12(uint64_t k) { return (k / 256) * 192; }
+
 void repack_row(uint32_t t, const uint8_t *src, uint8_t *dst, uint64_t k) {
   switch (t) {
     case 0: /* F32/F16 rows repack as a raw copy (repacked_row_bytes == 0

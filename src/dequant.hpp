@@ -72,6 +72,13 @@ uint64_t repacked_row_bytes(uint32_t ggml_type, uint64_t k);
 /* dst must hold repacked_row_bytes(type, k). src is the raw GGUF row. */
 void repack_row(uint32_t ggml_type, const uint8_t *src, uint8_t *dst,
                 uint64_t k);
+/* P3.2 PRE-DECODED q4_k repack: scales stored as ready fp32 products
+ * (d*s, d*mn) -- the GEMV kernels do zero scale-decode ALU. Row stride =
+ * nb*192 (+33% bytes; the scale decode was the measured bottleneck). */
+void repack_row_pre12(const uint8_t *src, uint8_t *dst, uint64_t k);
+void dequant_row_repacked_pre12(const uint8_t *src, uint64_t k, float *out);
+uint64_t repacked_pre_row_bytes_12(uint64_t k);
+
 /* Reference dequant of a REPACKED row (verify + tests; the GPU kernels
  * mirror this math exactly). */
 void dequant_row_repacked(uint32_t ggml_type, const uint8_t *src, uint64_t k,

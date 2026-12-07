@@ -1886,3 +1886,73 @@ kernel void amg_gemv_q4_k_acc(const device uint8_t *w [[buffer(0)]],
     if (lsid == 0) y[row] += t; /* x slot doubles as the accumulator */
 }
 
+
+
+
+
+
+
+
+/* ---- P3.2 pre-decoded q4_k gemv -------------------------------------------
+ * Reads repack_row_pre12's layout: per row [scales: nb*32B (8 fp32
+ * sub-block pairs: d*s, d*mn)][qs: nb*128B]. A chunk's four scale values
+ * (sub-blocks 2g, 2g+1) are ONE contiguous 16B load; zero decode ALU.
+ * Row stride = nb*160. Otherwise identical math to amg_gemv_q4_k. */
+kernel void amg_gemv_q4_k_pre(const device uint8_t *w [[buffer(0)]],
+                              const device float *x [[buffer(1)]],
+                              device float *y [[buffer(2)]],
+                              constant uint32_t &k [[buffer(3)]],
+                              constant uint32_t &n_rows [[buffer(4)]],
+                              uint gid [[thread_position_in_grid]],
+                              uint lane [[thread_position_in_threadgroup]],
+                              uint lsid [[thread_index_in_simdgroup]]) {
+    const uint row = (gid / 64) * 2 + ((gid % 64) / 32);
+    if (row >= n_rows) return;
+    const uint nb = k / 256;
+    const uint nchunks = nb * 8;
+    const device uint8_t *rb = w + (size_t)row * nb * 192;
+    const device uint8_t *nib = rb + (size_t)nb * 64;
+    float acc0 = 0.0f, acc1 = 0.0f;
+    for (uint c = lsid; c < nchunks; c += 64) {
+        {
+            const uint b = c >> 3;
+            const uint w8 = c & 7;
+            const uint gg = w8 >> 1;
+            const uint hlf = w8 & 1;
+            const float4 scv = as_type<float4>(
+                *reinterpret_cast<const device uint4 *>(rb + (size_t)b * 64 +
+                                                         (size_t)gg * 16));
+            const float d1 = scv.x, mm1 = scv.y;
+            const float d2 = scv.z, mm2 = scv.w;
+            const device uint8_t *q4 = nib + (size_t)b * 128 + (size_t)w8 * 16;
+            const device float *xlo = x + (size_t)(256 * b + 64 * gg + 16 * hlf);
+            const device float *xhi = xlo + 32;
+            for (uint i = 0; i < 16; ++i) {
+                acc0 += (d1 * float(q4[i] & 0xF) - mm1) * xlo[i];
+                acc0 += (d2 * float(q4[i] >> 4) - mm2) * xhi[i];
+            }
+        }
+        if (c + 32 < nchunks) {
+            const uint c2 = c + 32;
+            const uint b = c2 >> 3;
+            const uint w8 = c2 & 7;
+            const uint gg = w8 >> 1;
+            const uint hlf = w8 & 1;
+            const float4 scv = as_type<float4>(
+                *reinterpret_cast<const device uint4 *>(rb + (size_t)b * 64 +
+                                                         (size_t)gg * 16));
+            const float d1 = scv.x, mm1 = scv.y;
+            const float d2 = scv.z, mm2 = scv.w;
+            const device uint8_t *q4 = nib + (size_t)b * 128 + (size_t)w8 * 16;
+            const device float *xlo = x + (size_t)(256 * b + 64 * gg + 16 * hlf);
+            const device float *xhi = xlo + 32;
+            for (uint i = 0; i < 16; ++i) {
+                acc1 += (d1 * float(q4[i] & 0xF) - mm1) * xlo[i];
+                acc1 += (d2 * float(q4[i] >> 4) - mm2) * xhi[i];
+            }
+        }
+    }
+    const float total = simd_sum(acc0 + acc1);
+    if (lsid == 0) y[row] = total;
+}
+
