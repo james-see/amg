@@ -243,6 +243,74 @@ void dequant_row_repacked_pre12(const uint8_t *src, uint64_t k, float *out) {
 
 uint64_t repacked_pre_row_bytes_12(uint64_t k) { return (k / 256) * 192; }
 
+/* P3.2 pre-decoded q6_k: per block [16 fp32 (d * int8 scale)][192B data]
+ * (the repacked data groups are unchanged). A chunk's 4 scales (s1..s4
+ * for grp) are one 16B load. Stride nb*256 (vs nb*224, +14% bytes). */
+void repack_row_pre14(const uint8_t *src, uint8_t *dst, uint64_t k) {
+  const uint64_t nb = k / 256;
+  const BlockQ6_K *b = reinterpret_cast<const BlockQ6_K *>(src);
+  uint8_t *data = dst + nb * 64;
+  for (uint64_t i = 0; i < nb; ++i) {
+    float *sc = reinterpret_cast<float *>(dst + i * 64);
+    const float d = fp16_to_fp32(b[i].d);
+    /* store the 4 products per CHUNK (grp) contiguously: the kernel's
+     * s1..s4 for grp are scales[n_off + isi + {0,2,4,6}] (stride 2),
+     * NOT 4 consecutive scales. */
+    for (uint32_t grp = 0; grp < 4; ++grp) {
+      const uint32_t n_off = (grp / 2) * 8;
+      const uint32_t isi = grp & 1;
+      float *g = sc + grp * 4;
+      g[0] = d * float(b[i].scales[n_off + isi + 0]);
+      g[1] = d * float(b[i].scales[n_off + isi + 2]);
+      g[2] = d * float(b[i].scales[n_off + isi + 4]);
+      g[3] = d * float(b[i].scales[n_off + isi + 6]);
+    }
+    uint8_t *dd = data + i * 192;
+    for (uint32_t grp = 0; grp < 4; ++grp) {
+      const uint64_t no = (grp / 2) * 64;
+      const uint64_t nq = (grp / 2) * 32;
+      const uint32_t l0 = (grp % 2) * 16;
+      uint8_t *g = dd + grp * 48;
+      std::memcpy(g + 0, b[i].ql + no + l0, 16);
+      std::memcpy(g + 16, b[i].ql + no + l0 + 32, 16);
+      std::memcpy(g + 32, b[i].qh + nq + l0, 16);
+    }
+  }
+}
+
+void dequant_row_repacked_pre14(const uint8_t *src, uint64_t k, float *out) {
+  const uint64_t nb = k / 256;
+  const uint8_t *data = src + nb * 64;
+  for (uint64_t i = 0; i < nb; ++i) {
+    const float *sc = reinterpret_cast<const float *>(src + i * 64);
+    for (uint32_t grp = 0; grp < 4; ++grp) {
+      const uint64_t n = (grp / 2) * 128;
+      const uint64_t n_off = (grp / 2) * 8;
+      const uint32_t l0 = (grp % 2) * 16;
+      const uint32_t isi = grp & 1;
+      const float *g = sc + grp * 4;
+      const float s1 = g[0], s2 = g[1], s3 = g[2], s4 = g[3];
+      const uint8_t *g48 = data + i * 192 + (size_t)grp * 48;
+      const uint8_t *ql_lo = g48;
+      const uint8_t *ql_hi = g48 + 16;
+      const uint8_t *qh = g48 + 32;
+      const uint64_t e0 = 256 * i + n + l0;
+      for (uint64_t j = 0; j < 16; ++j) {
+        const int q1 = int(ql_lo[j] & 0xF) | (((qh[j] >> 0) & 3) << 4);
+        const int q2 = int(ql_hi[j] & 0xF) | (((qh[j] >> 2) & 3) << 4);
+        const int q3 = int(ql_lo[j] >> 4) | (((qh[j] >> 4) & 3) << 4);
+        const int q4 = int(ql_hi[j] >> 4) | (((qh[j] >> 6) & 3) << 4);
+        out[e0 + j] = s1 * float(q1 - 32);
+        out[e0 + 32 + j] = s2 * float(q2 - 32);
+        out[e0 + 64 + j] = s3 * float(q3 - 32);
+        out[e0 + 96 + j] = s4 * float(q4 - 32);
+      }
+    }
+  }
+}
+
+uint64_t repacked_pre_row_bytes_14(uint64_t k) { return (k / 256) * 256; }
+
 void repack_row(uint32_t t, const uint8_t *src, uint8_t *dst, uint64_t k) {
   switch (t) {
     case 0: /* F32/F16 rows repack as a raw copy (repacked_row_bytes == 0

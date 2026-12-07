@@ -222,7 +222,7 @@ bool forward_once(const ModelGraph &g, const ModelHyperparams &hp,
     switch (w->ggml_type) {
       case 8: kname = "amg_gemv_q8_0"; break;
       case 12: kname = "amg_gemv_q4_k_pre"; break; /* P3.2 pre-decoded */
-      case 14: kname = "amg_gemv_q6_k"; break;
+      case 14: kname = "amg_gemv_q6_k_pre"; break; /* P3.2 pre-decoded */
       case 1: kname = "amg_gemv_f16"; break; /* raw pass-through rows */
       default:
         return fail("unsupported gemv weight type " +
@@ -380,7 +380,7 @@ bool forward_once(const ModelGraph &g, const ModelHyperparams &hp,
           amg::repacked_pre_row_bytes_12(hidden32);
       const uint64_t down_slice = uint64_t(hidden32) *
           (down_exps->ggml_type == 14
-               ? amg::repacked_row_bytes(14, effn)
+               ? amg::repacked_pre_row_bytes_14(effn)
                : amg::repacked_pre_row_bytes_12(effn));
       /* router: cooperative F32 gemv -> logits, then top-k + renorm */
       push("amg_gemv_f32", {aid, aid, aid},
@@ -410,7 +410,8 @@ bool forward_once(const ModelGraph &g, const ModelHyperparams &hp,
       /* down gemv per slot (per-slot activations) */
       const uint32_t down_rows = topk * hidden32;
       const char *down_kernel =
-          down_exps->ggml_type == 14 ? "amg_moe_down_q6k" : "amg_moe_down_q4k_pre";
+          down_exps->ggml_type == 14 ? "amg_moe_down_q6k_pre"
+                                     : "amg_moe_down_q4k_pre";
       push(down_kernel, {aid, aid, aid, aid},
            {W + down_exps->arena_offset, A + L.moe_act, A + L.moe_ids,
             A + L.moe_outs},
@@ -714,7 +715,7 @@ bool forward_batch(const ModelGraph &g, const ModelHyperparams &hp,
       switch (w->ggml_type) {
         case 8: kname = "amg_gemv_q8_0"; break;
         case 12: kname = "amg_gemv_q4_k_pre"; break;
-        case 14: kname = "amg_gemv_q6_k"; break;
+        case 14: kname = "amg_gemv_q6_k_pre"; break;
         case 1: kname = "amg_gemv_f16"; break;
         default: return fail("unsupported gemv type");
       }
@@ -726,7 +727,7 @@ bool forward_batch(const ModelGraph &g, const ModelHyperparams &hp,
     switch (w->ggml_type) {
       case 8: kname = "amg_gemm_q8_0_m"; break;
       case 12: kname = "amg_gemm_q4_k_m"; break;
-      case 14: kname = "amg_gemm_q6_k_m"; break;
+      case 14: kname = "amg_gemm_q6_k_m_pre"; break; /* P3.2 pre-decoded */
       case 1: kname = "amg_gemm_f16_m"; break;
       default: return fail("unsupported gemm type");
     }

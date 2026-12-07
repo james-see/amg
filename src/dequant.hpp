@@ -79,6 +79,12 @@ void repack_row_pre12(const uint8_t *src, uint8_t *dst, uint64_t k);
 void dequant_row_repacked_pre12(const uint8_t *src, uint64_t k, float *out);
 uint64_t repacked_pre_row_bytes_12(uint64_t k);
 
+/* P3.2 PRE-DECODED q6_k: scales stored as ready fp32 (d * int8 scale);
+ * row stride nb*256. */
+void repack_row_pre14(const uint8_t *src, uint8_t *dst, uint64_t k);
+void dequant_row_repacked_pre14(const uint8_t *src, uint64_t k, float *out);
+uint64_t repacked_pre_row_bytes_14(uint64_t k);
+
 /* Reference dequant of a REPACKED row (verify + tests; the GPU kernels
  * mirror this math exactly). */
 void dequant_row_repacked(uint32_t ggml_type, const uint8_t *src, uint64_t k,

@@ -118,7 +118,7 @@ int main() {
       "amg_dequant_q8_0", "amg_dequant_q4_k", "amg_dequant_q6_k",
       "amg_gemv_q8_0", "amg_gemv_q4_k", "amg_gemv_q6_k",
       "amg_gemm_q8_0_m", "amg_gemm_q4_k_m", "amg_gemm_q6_k_m",
-      "amg_gemv_f16", "amg_gemm_f16_m", "amg_gemv_q4_k_pre", "amg_gemv_q4_k_acc_pre", "amg_gemv_qkv_pre", "amg_moe_gateup_q4k_pre", "amg_moe_down_q4k_pre", "amg_gemm_q4_k_m_pre", "amg_gemv_f32",
+      "amg_gemv_f16", "amg_gemm_f16_m", "amg_gemv_q4_k_pre", "amg_gemv_q4_k_acc_pre", "amg_gemv_qkv_pre", "amg_moe_gateup_q4k_pre", "amg_moe_down_q4k_pre", "amg_moe_down_q6k_pre", "amg_gemv_q6_k_pre", "amg_gemm_q6_k_m_pre", "amg_gemm_q4_k_m_pre", "amg_gemv_f32",
       "amg_moe_topk_f32", "amg_moe_gateup_q4k", "amg_moe_down_q6k", "amg_moe_down_q4k", "amg_moe_combine",
       "amg_rmsnorm_f32", "amg_rope_neox_f32", "amg_swiglu_f32", "amg_qknorm_rope_f32", "amg_attn_flash_f32", "amg_gemv_qkv", "amg_gemv_q4_k_acc",
       "amg_add_f32", "amg_rmsnorm_multi_f32", "amg_attn_gqa_simple_f32",
@@ -1318,6 +1318,78 @@ int main() {
           ctx.buffer_release(wbp2);
           ctx.buffer_release(xbp2);
           ctx.buffer_release(ybp2);
+        }
+        /* q6_k decode-cost probe at the lm-head shape (56 MB) */
+        {
+          const uint64_t rows_h = 38912, k_h = 2048;
+          auto raw_h = random_bytes(rows_h * (k_h / 256) * 210);
+          mask_d_scalars(raw_h, 14, k_h);
+          const uint64_t rr_h = amg::repacked_row_bytes(14, k_h);
+          std::vector<uint8_t> rep_h(rr_h * rows_h);
+          for (uint64_t r = 0; r < rows_h; ++r) {
+            amg::repack_row(14, raw_h.data() + r * (k_h / 256) * 210,
+                            rep_h.data() + r * rr_h, k_h);
+          }
+          const uint64_t xh = ctx.buffer_create(k_h * 4, nullptr, &err);
+          const uint64_t wh = ctx.buffer_create(rep_h.size(), rep_h.data(), &err);
+          const uint64_t yh = ctx.buffer_create(rows_h * 4, nullptr, &err);
+          uint32_t kh32 = uint32_t(k_h), rh32 = uint32_t(rows_h);
+          const double mh = double(rr_h * rows_h) / 1e6;
+          const double t_h1 = bench_moe("q6_k WITH decode (56MB)", [&](std::vector<amg::KernelDispatch> &qq) {
+            qq.push_back(amg::KernelDispatch{"amg_gemv_q6_k", {wh, xh, yh}, {},
+                {bytes_arg(&kh32, 4), bytes_arg(&rh32, 4)},
+                uint64_t((rows_h + 1) / 2) * 64, 64});
+          });
+          const double t_h2 = bench_moe("q6_k NO decode (56MB)", [&](std::vector<amg::KernelDispatch> &qq) {
+            qq.push_back(amg::KernelDispatch{"amg_gemv_q6_k_probe", {wh, xh, yh}, {},
+                {bytes_arg(&kh32, 4), bytes_arg(&rh32, 4)},
+                uint64_t((rows_h + 1) / 2) * 64, 64});
+          });
+          std::printf("  q6_k 56MB: decode %.1f GB/s, no-decode %.1f GB/s\n",
+                      mh / 1e3 / (t_h1 / 1e3), mh / 1e3 / (t_h2 / 1e3));
+          ctx.buffer_release(xh);
+          ctx.buffer_release(wh);
+          ctx.buffer_release(yh);
+        }
+        /* lm-head shape: [151936, 2560] pre14 vs old q6_k */
+        {
+          const uint64_t rows_l = 151936, k_l = 2560;
+          auto raw_l = random_bytes(rows_l * (k_l / 256) * 210);
+          mask_d_scalars(raw_l, 14, k_l);
+          const uint64_t rr_o = amg::repacked_row_bytes(14, k_l);
+          const uint64_t rr_p = amg::repacked_pre_row_bytes_14(k_l);
+          std::vector<uint8_t> ro(rr_o * rows_l), rp(rr_p * rows_l);
+          for (uint64_t r = 0; r < rows_l; ++r) {
+            amg::repack_row(14, raw_l.data() + r * (k_l / 256) * 210,
+                            ro.data() + r * rr_o, k_l);
+            amg::repack_row_pre14(raw_l.data() + r * (k_l / 256) * 210,
+                                  rp.data() + r * rr_p, k_l);
+          }
+          const uint64_t xl = ctx.buffer_create(k_l * 4, nullptr, &err);
+          const uint64_t bol = ctx.buffer_create(ro.size(), ro.data(), &err);
+          const uint64_t bpl = ctx.buffer_create(rp.size(), rp.data(), &err);
+          const uint64_t yl = ctx.buffer_create(rows_l * 4, nullptr, &err);
+          uint32_t kl32 = uint32_t(k_l), rl32 = uint32_t(rows_l);
+          const double mo_l = double(rr_o * rows_l) / 1e6;
+          const double mp_l = double(rr_p * rows_l) / 1e6;
+          const double t_lo = bench_moe("q6_k OLD lm-head", [&](std::vector<amg::KernelDispatch> &qq) {
+            qq.push_back(amg::KernelDispatch{"amg_gemv_q6_k", {bol, xl, yl}, {},
+                {bytes_arg(&kl32, 4), bytes_arg(&rl32, 4)},
+                uint64_t((rows_l + 1) / 2) * 64, 64});
+          });
+          const double t_lp = bench_moe("q6_k_pre lm-head", [&](std::vector<amg::KernelDispatch> &qq) {
+            qq.push_back(amg::KernelDispatch{"amg_gemv_q6_k_pre", {bpl, xl, yl}, {},
+                {bytes_arg(&kl32, 4), bytes_arg(&rl32, 4)},
+                uint64_t((rows_l + 1) / 2) * 64, 64});
+          });
+          std::printf("  lm-head: old %.1f GB/s (%.1f MB), pre14 %.1f GB/s "
+                      "(%.1f MB)\n",
+                      mo_l / 1e3 / (t_lo / 1e3), mo_l,
+                      mp_l / 1e3 / (t_lp / 1e3), mp_l);
+          ctx.buffer_release(xl);
+          ctx.buffer_release(bol);
+          ctx.buffer_release(bpl);
+          ctx.buffer_release(yl);
         }
         /* L2-exceeding rate check (56 MB > M4 Max L2): pre12 vs old */
         {
