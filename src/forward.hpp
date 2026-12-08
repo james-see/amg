@@ -76,10 +76,21 @@ struct ForwardQueue {
   std::vector<Patch> patches;
   bool built = false;
 
+  /* P3.2 ICB: the queue encoded once into an indirect command buffer.
+   * Position fields become args-pool byte offsets (slots); grids are
+   * baked, so a queue with any kGridNpos patch cannot use the ICB. */
+  uint64_t icb_id = 0;
+  std::vector<amg::IcbPatchSlot> icb_slots;
+  bool icb_encoded = false;
+  uint64_t pos_block = 0; /* arena: [n_pos, pos, posf] live device state */
+
   void reset() {
     q.clear();
     patches.clear();
     built = false;
+    icb_id = 0;
+    icb_slots.clear();
+    icb_encoded = false;
   }
 };
 

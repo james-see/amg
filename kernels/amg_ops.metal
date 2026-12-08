@@ -1092,9 +1092,10 @@ kernel void amg_kv_write_f32(const device float *k [[buffer(0)]],
                              device float *kc [[buffer(2)]],
                              device float *vc [[buffer(3)]],
                              constant uint32_t &row_floats [[buffer(4)]],
-                             constant uint32_t &pos [[buffer(5)]],
+                             const device uint32_t *pos_blk [[buffer(5)]], /* [n_pos, pos, posf] */
                              uint t [[thread_position_in_grid]]) {
     if (t >= row_floats) return;
+    const uint32_t pos = pos_blk[1];
     kc[(size_t)pos * row_floats + t] = k[t];
     vc[(size_t)pos * row_floats + t] = v[t];
 }
@@ -1625,13 +1626,14 @@ kernel void amg_qknorm_rope_f32(device float *q [[buffer(0)]],
                                 device float *k [[buffer(1)]],
                                 const device float *qw [[buffer(2)]],
                                 const device float *kw [[buffer(3)]],
-                                constant uint4 &cfg [[buffer(4)]], /* nq, nkv, hd, 0 */
-                                constant float &eps [[buffer(5)]],
-                                constant float &posf [[buffer(6)]],
+                                const device float *pos_blk [[buffer(4)]], /* [n_pos, pos, posf] */
+                                constant uint4 &cfg [[buffer(5)]], /* nq, nkv, hd, 0 */
+                                constant float &eps [[buffer(6)]],
                                 constant float &theta [[buffer(7)]],
                                 uint gid [[thread_position_in_grid]],
                                 uint lane [[thread_position_in_threadgroup]],
                                 uint lsid [[thread_index_in_simdgroup]]) {
+    const float posf = pos_blk[1];
     const uint nq = cfg.x, nkv = cfg.y, hd = cfg.z;
     const uint nheads = nq + nkv;
     const uint h = gid / hd;
@@ -1683,13 +1685,14 @@ kernel void amg_attn_flash_f32(const device float *q [[buffer(0)]],
                                const device float *kc [[buffer(1)]],
                                const device float *vc [[buffer(2)]],
                                device float *out [[buffer(3)]],
-                               constant uint4 &cfg [[buffer(4)]], /* nq, nkv, hd, n_pos */
-                               constant float &scale [[buffer(5)]],
+                               const device uint32_t *npos_blk [[buffer(4)]], /* [n_pos, ...] */
+                               constant uint4 &cfg [[buffer(5)]], /* nq, nkv, hd, 0 */
+                               constant float &scale [[buffer(6)]],
                                uint gid [[thread_position_in_grid]],
                                uint t [[thread_position_in_threadgroup]],
                                uint li [[thread_index_in_simdgroup]],
                                uint sg [[simdgroup_index_in_threadgroup]]) {
-    const uint nq = cfg.x, nkv = cfg.y, hd = cfg.z, n_pos = cfg.w;
+    const uint nq = cfg.x, nkv = cfg.y, hd = cfg.z, n_pos = npos_blk[0];
     const uint h = gid / hd;
     if (h >= nq) return; /* grid = nq * hd */
     const uint kvh = h * nkv / nq;

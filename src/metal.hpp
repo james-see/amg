@@ -45,6 +45,25 @@ struct KernelDispatch {
   uint32_t group = 32;
 };
 
+/* ---- P3.2 ICB: pre-encoded decode queue -----------------------------------
+ * Classic ICBs cannot inline setBytes, so every dispatch's scalar args
+ * are copied into a shared args-pool MTLBuffer at encode time; each arg
+ * binds into the pool at a 16B-aligned slot. Fields the caller marks
+ * (position scalars) are reported back as pool byte offsets so the CPU
+ * can rewrite them per token before icb_execute. Grids are baked -- a
+ * queue whose grids change per token can't use the ICB path. */
+struct IcbPatchSpec {
+  uint32_t dispatch;    /* dispatch index in the encoded queue */
+  uint32_t arg;        /* arg index within that dispatch */
+  uint32_t byte_off;   /* offset of the 4-byte field inside the arg */
+  uint8_t kind;        /* caller's tag, echoed back */
+};
+
+struct IcbPatchSlot {
+  uint64_t pool_offset; /* 4-byte field at this byte offset in the pool */
+  uint8_t kind;         /* caller's tag */
+};
+
 class MetalContext {
  public:
   MetalContext();
@@ -100,6 +119,25 @@ class MetalContext {
    * receives GPU execution time. */
   bool kernel_run_batch(const std::vector<KernelDispatch> &dispatches,
                         std::string *error, double *gpu_seconds = nullptr);
+
+  /* ---- P3.2 ICB (pre-encoded decode queue) ----
+   * Encode the dispatch queue ONCE into a classic MTLIndirectCommandBuffer
+   * (serial execution semantics, same as kernel_run_batch). Args live in a
+   * shared pool; patch_specs mark position-dependent 4-byte fields and
+   * come back as pool byte offsets in *slots (kind echoed). Execute with
+   * icb_execute after patching icb_pool_ptr() bytes. One ICB per queue
+   * build; release with icb_release. */
+  bool icb_encode(const std::vector<KernelDispatch> &dispatches,
+                  const std::vector<IcbPatchSpec> &patch_specs,
+                  uint64_t *icb_id, std::vector<IcbPatchSlot> *slots,
+                  std::string *error);
+  /* CPU-visible args pool (patch slots here, then icb_execute). */
+  uint8_t *icb_pool_ptr(uint64_t icb_id);
+  /* Execute all encoded commands on one command buffer; commit+wait.
+   * gpu_seconds (optional) receives the GPU execution window. */
+  bool icb_execute(uint64_t icb_id, std::string *error,
+                   double *gpu_seconds = nullptr);
+  void icb_release(uint64_t icb_id);
 
   /* Encode + execute the amg_selftest_fill kernel and verify 1M results.
    * ms_submit_to_wait (optional) receives the submit->wait duration. */

@@ -38,6 +38,46 @@ Remaining levers for the last 2.3 ms (in expected-value order):
    buffer patched per token. This is the plan's original endgame (the
    ForwardQueue is documented as "the stepping stone to P4's fully
    pre-encoded ICB"). Medium effort, biggest single win left.
+   **Status: implemented, in gating.** Platform recipe (macOS 26 / AGX
+   G16X, all three parts required):
+   (a) pipelines via `[device newCompilerWithDescriptor:]` with
+   `supportIndirectCommandBuffers` enabled — classic
+   `newComputePipelineStateWithFunction:` pipelines crash classic ICBs;
+   (b) every bound buffer **and the args pool** in an `MTLResidencySet`
+   (`[cb useResidencySet:]`) — otherwise commands complete with zero
+   writes;
+   (c) **classic ICBs copy `constant`-address-space args at encode time
+   (frozen)** — per-token position state must travel through a live
+   device-space block: a 16B arena buffer `[n_pos, pos, posf]` patched
+   with memcpys before each `icb_execute`, bound as an extra buffer on
+   the three position-carrying kernels (`amg_qknorm_rope_f32`,
+   `amg_kv_write_f32`, `amg_attn_flash_f32`). All other args are static
+   and freeze harmlessly. `AMG_CLASSIC_QUEUE=1` forces the classic
+   re-encode path for A/B.
+   **Status 2026-12-07 (end of day): mechanism green, 3 test checks open.**
+   - `test_metal`: ALL checks passed (1-command probe, serial ordering,
+     multi-arg pool bindings, patch probes: constant FROZEN / device
+     ptr LIVE).
+   - `test_kernels`: 3 checks fail deterministically after the
+     buffer-index fix (pos block moved to `[[buffer(4)]]` in
+     `amg_qknorm_rope_f32` and `amg_attn_flash_f32`, which also fixed
+     the former hang): qknorm_rope q (worst 2.13), k (worst 1.86),
+     flash (worst 0.00729). Cause: the test's CPU reference / binding
+     order still assumes the old `constant`-arg layout.
+   - Next steps, in order:
+     1. Align `tests/test_kernels.cpp` with the new param order: the
+        pos block is buffer index 4 in both kernels; the CPU reference
+        must use the same `posf`/`n_pos` values written into the block
+        (qr_npos=130, qr_pos=3, posf=3.0). One verification run only.
+     2. `amg fwdcmp` 4B, then 30B (per-layer ≤1e-4, both paths).
+     3. Goldens: 4B 5/5, 30B 4/5 + documented tie.
+     4. A/B bench ICB vs classic (`AMG_CLASSIC_QUEUE=1`) on 4B + 30B;
+        expect ~150 tok/s on 4B (seen: 150.5 vs 106) and the 30B to
+        close most of the 2.3 ms gap toward 131.8.
+     5. Commit everything (metal.hpp/.mm, forward.hpp/.cpp,
+        amg_ops.metal, tests) with this recipe in the commit message.
+   - Note: `tests/test_kernels.cpp` now has PHASE/run flush diagnostics
+     (added to trace the stall); keep or trim as preferred.
 9. **rmsnorm-into-gemv fusion** (pre-pass scale + inline w-multiply):
    ~6 µs × 2 norms × 48 layers ≈ 0.6 ms/token.
 10. **Dispatch-gap audit**: attention runs 6 dispatches/layer for ~87 µs

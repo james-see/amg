@@ -24,6 +24,15 @@ static int g_failures = 0;
     }                                                                   \
   } while (0)
 
+/* Stall diagnostics: print + flush at every phase boundary so a hung
+ * command buffer still shows the last completed phase. */
+static long g_step = 0;
+#define PHASE(tag)                                                      \
+  do {                                                                  \
+    std::fprintf(stderr, "[step %ld] %s\n", ++g_step, tag);            \
+    std::fflush(stderr);                                                \
+  } while (0)
+
 using amg::MetalContext;
 
 static std::mt19937 rng(1234);
@@ -111,7 +120,9 @@ static bool close_enough(const float *a, const float *b, size_t n, double rel,
 int main() {
   MetalContext ctx;
   std::string err;
+  PHASE("create");
   CHECK(ctx.create(&err));
+  PHASE("metallib_load");
   CHECK(ctx.metallib_load(amg::embedded::metallib, amg::embedded::metallib_len, &err));
 
   const char *kernels[] = {
@@ -125,12 +136,16 @@ int main() {
       "amg_kv_write_f32",
   };
   for (const char *k : kernels) CHECK(ctx.kernel_load(k, &err));
+  PHASE("kernel_load all");
 
   const std::vector<uint64_t> no_offsets;
 
   auto run = [&](const char *name, const std::vector<uint64_t> &bufs,
                  const std::vector<std::pair<const void *, uint64_t>> &args,
                  uint64_t grid, uint32_t group) -> bool {
+    std::fprintf(stderr, "[run] %s grid=%llu group=%u\n", name,
+                 (unsigned long long)grid, group);
+    std::fflush(stderr);
     return ctx.kernel_run_1d(name, bufs, no_offsets, args, grid, group, &err);
   };
 
@@ -896,8 +911,17 @@ int main() {
       const uint64_t qwb = ctx.buffer_create(qw.size() * 4, qw.data(), &err);
       const uint64_t kwb = ctx.buffer_create(kw.size() * 4, kw.data(), &err);
       const uint32_t qr_cfg[4] = {nq, nkv, hd, 0};
-      CHECK(run("amg_qknorm_rope_f32", {qb, kb, qwb, kwb},
-                {{&qr_cfg, 16}, {&eps, 4}, {&posf, 4}, {&theta, 4}},
+      /* live position block: [n_pos, pos, posf] */
+      const uint32_t qr_npos = 130, qr_pos = 3;
+      const uint64_t qbb = ctx.buffer_create(16, nullptr, &err);
+      {
+        uint8_t *p = static_cast<uint8_t *>(ctx.buffer_contents(qbb));
+        std::memcpy(p + 0, &qr_npos, 4);
+        std::memcpy(p + 4, &qr_pos, 4);
+        std::memcpy(p + 8, &posf, 4);
+      }
+      CHECK(run("amg_qknorm_rope_f32", {qb, kb, qwb, kwb, qbb},
+                {{&qr_cfg, 16}, {&eps, 4}, {&theta, 4}},
                 uint64_t(nheads) * hd, hd));
       std::vector<float> got(qin.size());
       std::memcpy(got.data(), ctx.buffer_contents(qb), qin.size() * 4);
@@ -943,14 +967,14 @@ int main() {
       const uint64_t kcb = ctx.buffer_create(kc.size() * 4, kc.data(), &err);
       const uint64_t vcb = ctx.buffer_create(vc.size() * 4, vc.data(), &err);
       const uint64_t yfb = ctx.buffer_create(ref_out.size() * 4, nullptr, &err);
-      const uint32_t fl_cfg[4] = {nq, nkv, hd, n_pos};
-      CHECK(run("amg_attn_flash_f32", {qb, kcb, vcb, yfb},
+      const uint32_t fl_cfg[4] = {nq, nkv, hd, 0};
+      CHECK(run("amg_attn_flash_f32", {qb, kcb, vcb, yfb, qbb},
                 {{&fl_cfg, 16}, {&scale, 4}}, uint64_t(nq) * hd, hd));
       std::vector<float> gotf(ref_out.size());
       std::memcpy(gotf.data(), ctx.buffer_contents(yfb), gotf.size() * 4);
       close_enough(gotf.data(), ref_out.data(), gotf.size(), 1e-3,
                    "amg_attn_flash_f32 (2-tile online softmax)");
-      for (uint64_t b : {qb, kb, qwb, kwb, kcb, vcb, yfb}) {
+      for (uint64_t b : {qb, kb, qwb, kwb, kcb, vcb, yfb, qbb}) {
         ctx.buffer_release(b);
       }
     }

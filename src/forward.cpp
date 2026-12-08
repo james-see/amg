@@ -308,8 +308,7 @@ bool forward_once(const ModelGraph &g, const ModelHyperparams &hp,
       push("amg_qknorm_rope_f32", {aid, aid, aid, aid},
            {A + L.q, A + L.k, W + attn_q_norm->arena_offset,
             W + attn_k_norm->arena_offset},
-           {bytes(qk_cfg, 16), bytes(&eps, 4), bytes(&posf, 4),
-            bytes(&theta, 4)},
+           {bytes(qk_cfg, 16), bytes(&eps, 4), bytes(&theta, 4)},
            uint64_t(nq + nkv) * hd, hd);
     }
     note(ForwardQueue::kPosF32, 2);
@@ -317,14 +316,14 @@ bool forward_once(const ModelGraph &g, const ModelHyperparams &hp,
     /* KV write, on-GPU (P2: no CPU work inside the step) */
     push("amg_kv_write_f32", {aid, aid, aid, aid},
          {A + L.k, A + L.v, L.kv_k(l), L.kv_v(l)},
-         {bytes(&kv_row_floats, 4), bytes(&pos, 4)}, kv_row_floats, 64);
+         {bytes(&kv_row_floats, 4)}, kv_row_floats, 64);
     note(ForwardQueue::kPosU32, 1);
 
     /* P3.2: flash-decode attention — scores + softmax + av fused into one
      * dispatch per layer (tiled online softmax, register accumulators).
-     * cfg = {nq, nkv, hd, n_pos}; n_pos is patch-noted per token. */
+     * cfg = {nq, nkv, hd, 0}; n_pos comes from the live pos block. */
     {
-      const uint32_t fl_cfg[4] = {nq, nkv, hd, n_pos};
+      const uint32_t fl_cfg[4] = {nq, nkv, hd, 0};
       push("amg_attn_flash_f32", {aid, aid, aid, aid},
            {A + L.q, L.kv_k(l), L.kv_v(l), A + L.attn},
            {bytes(fl_cfg, 16), bytes(&scale, 4)},
@@ -515,6 +514,95 @@ bool forward_once(const ModelGraph &g, const ModelHyperparams &hp,
   if (Q->built) {
     const uint32_t n_pos_now = pos + 1;
     const float pos_now = float(pos);
+
+    /* P3.2 ICB path: encode the queue ONCE into an indirect command
+     * buffer; per token, rewrite the position scalars in the args pool
+     * (shared storage -- plain memcpys) and execute the whole ICB with a
+     * single submit. Grids are baked at encode, so a queue with any
+     * kGridNpos patch can't use it; AMG_CLASSIC_QUEUE=1 forces the
+     * classic per-token re-encode for A/B. */
+    static const bool classic_queue = [] {
+      const char *e = getenv("AMG_CLASSIC_QUEUE");
+      return e && e[0] == '1';
+    }();
+    bool has_grid_npos = false;
+    for (const auto &p : patches) {
+      if (p.kind == ForwardQueue::kGridNpos) has_grid_npos = true;
+    }
+    const bool icb_active = !classic_queue && !has_grid_npos;
+    if (icb_active && !Q->icb_encoded) {
+      /* Live position block for the ICB path: [n_pos, pos, posf] in
+       * arena, device-space, patched before every execute (classic ICBs
+       * freeze `constant` args at encode). */
+      if (!Q->pos_block) {
+        Q->pos_block = ctx.buffer_create(16, nullptr, err);
+        if (!Q->pos_block)
+          return fail(*err);
+      }
+      {
+        const float posf0 = float(pos);
+        uint8_t *blk = static_cast<uint8_t *>(ctx.buffer_contents(Q->pos_block));
+        std::memcpy(blk + 0, &n_pos_now, 4);
+        std::memcpy(blk + 4, &pos_now, 4);
+        std::memcpy(blk + 8, &posf0, 4);
+      }
+      std::vector<KernelDispatch> disps;
+      disps.reserve(q.size());
+      for (const auto &d : q) {
+        KernelDispatch k;
+        k.name = d.name;
+        k.grid = d.grid;
+        k.group = d.group;
+        for (size_t i = 0; i < d.buffers.size(); ++i) {
+          k.buffers.push_back(d.buffers[i]);
+          k.offsets.push_back(d.offsets[i]);
+        }
+        for (const auto &a : d.args)
+          k.args.push_back(a);
+        const std::string &nm = d.name;
+        if (nm == "amg_qknorm_rope_f32" || nm == "amg_kv_write_f32" ||
+            nm == "amg_attn_flash_f32") {
+          k.buffers.push_back(Q->pos_block);
+          k.offsets.push_back(0);
+        }
+        disps.push_back(std::move(k));
+      }
+      /* Position state now travels through the live block, so no pool
+       * patch specs are needed. */
+      std::vector<amg::IcbPatchSpec> specs;
+      if (!ctx.icb_encode(disps, specs, &Q->icb_id, &Q->icb_slots, err)) {
+        return fail(*err);
+      }
+      Q->icb_encoded = true;
+      if (debug_dump()) {
+        /* dump dispatch 0's pool slots: expected = its args */
+        const uint8_t *pool = ctx.icb_pool_ptr(Q->icb_id);
+        std::fprintf(stderr, "  icb d0 %s args:", q[0].name.c_str());
+        for (auto &a : q[0].args) {
+          for (uint8_t b : a) std::fprintf(stderr, " %02x", b);
+        }
+        std::fprintf(stderr, "\n  icb d0 pool[0..63]:");
+        for (int i = 0; i < 64; ++i) {
+          std::fprintf(stderr, " %02x", pool[i]);
+        }
+        std::fprintf(stderr, "\n");
+      }
+    }
+    if (icb_active) {
+      /* Patch the live position block and replay. */
+      const float posf = float(pos);
+      uint8_t *blk = static_cast<uint8_t *>(ctx.buffer_contents(Q->pos_block));
+      std::memcpy(blk + 0, &n_pos_now, 4);
+      std::memcpy(blk + 4, &pos_now, 4);
+      std::memcpy(blk + 8, &posf, 4);
+      const bool ok = ctx.icb_execute(Q->icb_id, err, gpu_seconds);
+      if (debug_dump()) {
+        dbg("f norm", arena, A + L.norm, hp.embedding_length);
+        dbg("f logits", arena, A + L.logits, 64);
+      }
+      return ok;
+    }
+
     for (const auto &p : patches) {
       if (p.kind == ForwardQueue::kGridNpos) continue;
       auto &arg = q[p.dispatch].args[p.arg];

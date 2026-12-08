@@ -1,8 +1,9 @@
 # amg — state of the project (summary)
 
-*Updated 2026-12-04, after P3.1 (qwen3moe decode) landed. Working notes and
-phase history live in [`project-plan.md`](project-plan.md) (§14 is the
-process log); this file is the snapshot of what exists today.*
+*Updated 2026-12-07, after P3.2 (kernel fusion + pre-decoded scales) and the
+ICB implementation. Working notes and phase history live in
+[`project-plan.md`](project-plan.md) (§14 is the process log); this file is
+the snapshot of what exists today.*
 
 amg is a Metal-native LLM inference runtime for Apple Silicon (M3–M5): C++
 core, thin C API (`amg_init/execute/synchronize/free`), one unified-memory
@@ -15,7 +16,7 @@ sampling live in the CLI.
 | Model | Role | amg (batch-1) | Local baselines |
 |---|---|---|---|
 | Qwen3-4B-Instruct-2507 (Q4_K_M) | dev anchor | **94–96 tok/s** plain greedy; spec decode 94.6 (K=3) | MLX 161.2 · llama.cpp 135.0 |
-| Qwen3-30B-A3B (Q4_K_M, MoE 128×top-8) | v1 target | **68.6 tok/s** (P3.2 fusion in progress) | llama.cpp 131.8 (tg128) · 1007 pp128 |
+| Qwen3-30B-A3B (Q4_K_M, MoE 128×top-8) | v1 target | **~100 tok/s** (P3.2 fused + pre-decoded scales; ICB pending A/B) | llama.cpp 131.8 (tg128) · 1007 pp128 |
 | Qwen3-0.6B (Q4_K_M) | spec-decode draft | runs as second in-process model | — |
 
 ## What is built
@@ -116,8 +117,10 @@ self-consistent test could see.
 - 4B: 94–96 tok/s, ~10.5 ms/token, GPU ~96% busy, ~250 GB/s effective of 546
   peak. P2 exit was 161 (MLX); gap 1.7×, kernel micro-tuning at diminishing
   returns.
-- 30B-A3B: 68.6 tok/s / 14.0 ms/token (attention 4.6 + MoE 10.0), target
+- 30B-A3B: ~100 tok/s / 9.9 ms/token (pre12+pre14, stable ×3), target
   131.8 / 7.6 ms. Remaining levers ranked in [`TODO.md`](TODO.md).
+  ICB pre-encoding implemented (see TODO item 8 for the platform recipe);
+  A/B numbers pending.
 - Spec decode: mechanism done + verified; perf break-even on 4B.
 
 ## Repo layout

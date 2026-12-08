@@ -1,6 +1,7 @@
 /* Metal runtime test: device probe, arena allocation + CPU visibility,
  * embedded-metallib load, and the kernel round-trip self-test.
  */
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -69,6 +70,176 @@ int main() {
   }
   CHECK(ms >= 0.0);
   std::printf("kernel round-trip: %.3f ms (1M elements verified)\n", ms);
+
+  /* P3.2 ICB isolation probe: ONE command encoded via the classic
+   * indirect-command-buffer path, executed, verified. Isolates driver-level
+   * ICB support from the full-queue integration. */
+  {
+    CHECK(ctx.kernel_load("amg_selftest_fill", &err));
+    const uint64_t N = 1ull << 20;
+    uint32_t pattern = 0x5C0FFEE;
+    /* offset probe: bind out at a large offset like the arena dispatches */
+    /* mirror the real arena geometry: multi-GB offsets */
+    const uint64_t out_off = getenv("AMG_ICB_OFF")
+        ? (getenv("AMG_ICB_OFF")[0] == '2' ? 3ull << 30 : 4096)
+        : 0;
+    const uint64_t out_b =
+        ctx.buffer_create(N * 4 + out_off, nullptr, &err);
+    const uint64_t pat_b = ctx.buffer_create(4, &pattern, &err);
+    amg::KernelDispatch d;
+    d.name = "amg_selftest_fill";
+    d.buffers = {out_b, pat_b};
+    d.offsets = {out_off, 0};
+    d.args = {std::vector<uint8_t>(reinterpret_cast<uint8_t *>(&pattern),
+                                   reinterpret_cast<uint8_t *>(&pattern) + 4)};
+    d.grid = N;
+    d.group = 64;
+    uint64_t icb_id = 0;
+    std::vector<amg::IcbPatchSlot> slots;
+    /* ordering probe: TWO commands to the SAME buffer with different
+     * patterns; serial execution must leave pattern2's result. */
+    const bool two_cmd = getenv("AMG_ICB_TWO");
+    uint32_t pattern2 = 0x0BAD0BAD;
+    if (two_cmd) {
+      /* small pattern2 command FIRST, big pattern1 second */
+      amg::KernelDispatch d1s;
+      d1s.name = "amg_selftest_fill";
+      d1s.buffers = {out_b, pat_b};
+      d1s.offsets = {out_off, 0};
+      d1s.args = {std::vector<uint8_t>(
+          reinterpret_cast<uint8_t *>(&pattern2),
+          reinterpret_cast<uint8_t *>(&pattern2) + 4)};
+      d1s.grid = N;
+      d1s.group = 64;
+      CHECK(ctx.icb_encode({d1s, d}, {}, &icb_id, &slots, &err));
+    } else {
+      CHECK(ctx.icb_encode({d}, {}, &icb_id, &slots, &err));
+    }
+    if (!err.empty()) {
+      std::fprintf(stderr, "test_metal: icb_encode: %s\n", err.c_str());
+      return 1;
+    }
+    double icb_gpu = -1.0;
+    CHECK(ctx.icb_execute(icb_id, &err, &icb_gpu));
+    if (!err.empty()) {
+      std::fprintf(stderr, "test_metal: icb_execute: %s\n", err.c_str());
+      return 1;
+    }
+    std::printf("icb execute gpu window: %.3f ms\n", icb_gpu * 1e3);
+    const uint32_t *outp =
+        static_cast<const uint32_t *>(ctx.buffer_contents(out_b)) + out_off / 4;
+    std::printf("icb out[0..3]: %08x %08x %08x %08x (want %08x %08x %08x %08x)\n",
+                outp[0], outp[1], outp[2], outp[3], pattern,
+                pattern ^ 1u, pattern ^ 2u, pattern ^ 3u);
+    uint64_t bad = 0;
+    const uint32_t expect = pattern; /* big cmd last if ordered */
+    /* multi-arg probe: rmsnorm_multi via ICB -- 3 buffers + 4 pool args,
+     * mirroring the model queue's first dispatch. */
+    {
+      CHECK(ctx.kernel_load("amg_rmsnorm_multi_f32", &err));
+      const uint32_t n = 2560;
+      std::vector<float> xv(n), wv(n), ref(n), got(n, 0);
+      for (uint32_t i = 0; i < n; ++i) {
+        xv[i] = -0.5f + float(i % 13) / 13.0f;
+        wv[i] = 0.5f + float(i % 7) / 7.0f;
+      }
+      double ss = 0;
+      for (uint32_t i = 0; i < n; ++i) ss += double(xv[i]) * double(xv[i]);
+      const float eps = 1e-6f;
+      const float inv = float(1.0 / std::sqrt(ss / n + eps));
+      for (uint32_t i = 0; i < n; ++i) ref[i] = xv[i] * inv * wv[i];
+      uint32_t one = 1, n2 = n;
+      amg::KernelDispatch r;
+      r.name = "amg_rmsnorm_multi_f32";
+      const uint64_t xb = ctx.buffer_create(n * 4, xv.data(), &err);
+      const uint64_t wb = ctx.buffer_create(n * 4, wv.data(), &err);
+      const uint64_t yb = ctx.buffer_create(n * 4, nullptr, &err);
+      r.buffers = {xb, wb, yb};
+      auto mkarg = [&](const void *p) {
+        return std::vector<uint8_t>(static_cast<const uint8_t *>(p),
+                                   static_cast<const uint8_t *>(p) + 4);
+      };
+      r.args = {mkarg(&n), mkarg(&one), mkarg(&eps), mkarg(&n2)};
+      r.grid = n;
+      r.group = 64;
+      uint64_t rid = 0;
+      std::vector<amg::IcbPatchSlot> rslots;
+      CHECK(ctx.icb_encode({r}, {}, &rid, &rslots, &err));
+      CHECK(ctx.icb_execute(rid, &err));
+      std::memcpy(got.data(), ctx.buffer_contents(yb), n * 4);
+      uint64_t rbad = 0;
+      double rworst = 0;
+      for (uint32_t i = 0; i < n; ++i) {
+        const double e = std::fabs(double(got[i]) - double(ref[i]));
+        if (e > rworst) rworst = e;
+        if (e > 1e-4) ++rbad;
+      }
+      std::printf("icb rmsnorm probe: worst %.3g, %llu bad\n", rworst,
+                  (unsigned long long)rbad);
+      ctx.icb_release(rid);
+      ctx.buffer_release(xb);
+      ctx.buffer_release(wb);
+      ctx.buffer_release(yb);
+    }
+    /* patch probe: rewrite the pattern arg IN THE POOL, re-execute, and
+     * check the kernel sees the NEW value. Classic ICBs copy
+     * constant-address-space args into the command at ENCODE time, so a
+     * `constant uint32_t &` arg freezes; a device-space pointer should
+     * read live. Note: outp is already shifted by out_off/4. */
+    uint32_t pattern3 = 0x0F0F0F0F;
+    std::memcpy(ctx.icb_pool_ptr(icb_id), &pattern3, 4);
+    CHECK(ctx.icb_execute(icb_id, &err));
+    uint64_t pbad = 0;
+    for (uint64_t i = 0; i < N; ++i) {
+      if (outp[i] != (pattern3 ^ uint32_t(i))) ++pbad;
+    }
+    std::printf("icb patch (constant arg): %s\n",
+                pbad == 0 ? "LIVE" : "FROZEN");
+    /* dev-pointer variant: same pool slot, device-space read */
+    {
+      CHECK(ctx.kernel_load("amg_selftest_fill_dev", &err));
+      amg::KernelDispatch dv;
+      dv.name = "amg_selftest_fill_dev";
+      dv.buffers = {out_b, pat_b};
+      dv.offsets = {out_off, 0};
+      dv.args = {};
+      dv.grid = N;
+      dv.group = 64;
+      /* bind the pool slot directly as buffer(1): device-space read of
+       * the patched bytes */
+      uint64_t dev_icb = 0;
+      std::vector<amg::IcbPatchSlot> dslots;
+      CHECK(ctx.icb_encode({dv}, {}, &dev_icb, &dslots, &err));
+      uint8_t *dpool = ctx.icb_pool_ptr(dev_icb);
+      std::memset(dpool, 0, 128);
+      std::memcpy(dpool + 16, &pattern3, 4); /* first arg slot = index 2 */
+      /* buffer(1) binds pat_b -- swap: re-encode with the pool bound at
+       * index 1 via offsets trick is complex; instead patch pat_b itself
+       * (it is shared storage) */
+      uint32_t pat_in = pattern3;
+      std::memcpy(ctx.buffer_contents(pat_b), &pat_in, 4);
+      CHECK(ctx.icb_execute(dev_icb, &err));
+      uint64_t dbad = 0;
+      for (uint64_t i = 0; i < N; ++i) {
+        if (outp[i] != (pattern3 ^ uint32_t(i))) ++dbad;
+      }
+      std::printf("icb patch (device ptr): %llu mismatches (0 = live)\\n",
+                  (unsigned long long)dbad);
+      ctx.icb_release(dev_icb);
+    }
+    /* final state = device-ptr command's output (pattern3) */
+    for (uint64_t i = 0; i < N; ++i) {
+      if (outp[i] != (pattern3 ^ uint32_t(i))) ++bad;
+    }
+    std::printf("icb offset probe: out_off=%llu\n",
+                (unsigned long long)out_off);
+    CHECK(bad == 0);
+    std::printf("icb probe: 1 command, %llu mismatches\n",
+                (unsigned long long)bad);
+    ctx.icb_release(icb_id);
+    ctx.buffer_release(out_b);
+    ctx.buffer_release(pat_b);
+  }
 
   if (g_failures) {
     std::fprintf(stderr, "test_metal: %d check(s) failed\n", g_failures);

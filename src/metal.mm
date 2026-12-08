@@ -77,6 +77,16 @@ struct MetalContext::Impl {
   std::unordered_map<std::string, id<MTLComputePipelineState>> pipelines;
   std::unordered_map<uint64_t, id<MTLBuffer>> buffers;
   uint64_t next_buffer_id = 1;
+  /* P3.2 ICB table: id -> {icb, args pool, dispatch count} */
+  struct IcbEntry {
+    id<MTLIndirectCommandBuffer> icb = nil;
+    id<MTLBuffer> pool = nil;
+    id<MTLResidencySet> residency = nil; /* P3.2: pipelines must be
+                                          * resident on macOS 26 drivers */
+    uint32_t n = 0;
+  };
+  std::unordered_map<uint64_t, IcbEntry> icbs;
+  uint64_t next_icb_id = 1;
 };
 
 MetalContext::MetalContext() : impl_(new Impl) {}
@@ -206,12 +216,43 @@ bool MetalContext::kernel_load(const char *name, std::string *error) {
     auto it = impl_->pipelines.find(key);
     if (it != impl_->pipelines.end()) return true;
     NSError *nserr = nil;
-    id<MTLFunction> fn = [impl_->library newFunctionWithName:[NSString stringWithUTF8String:name]];
-    if (!fn) {
-      if (error) *error = std::string("kernel '") + name + "' not found in library";
-      return false;
+    /* P3.2: create pipelines via the Metal 4 compiler path with ICB
+     * support ENABLED. Classic newComputePipelineStateWithFunction leaves
+     * the pipeline's indirect-command table unpopulated on this driver
+     * (macOS 26 / AGX G16X): MTLIndirectComputeCommand
+     * setComputePipelineState: then derefs NULL at +0xd48 and crashes.
+     * The MTL4-created pipeline still conforms to MTLComputePipelineState,
+     * so the classic dispatch path uses it unchanged. */
+    id<MTLComputePipelineState> ps = nil;
+    if (@available(macOS 26.0, *)) {
+      MTL4LibraryFunctionDescriptor *fdesc =
+          [[MTL4LibraryFunctionDescriptor alloc] init];
+      fdesc.name = [NSString stringWithUTF8String:name];
+      fdesc.library = impl_->library;
+      MTL4ComputePipelineDescriptor *pdesc =
+          [[MTL4ComputePipelineDescriptor alloc] init];
+      pdesc.computeFunctionDescriptor = fdesc;
+      pdesc.supportIndirectCommandBuffers =
+          MTL4IndirectCommandBufferSupportStateEnabled;
+      MTL4CompilerDescriptor *cdesc = [[MTL4CompilerDescriptor alloc] init];
+      id<MTL4Compiler> compiler =
+          [impl_->device newCompilerWithDescriptor:cdesc error:&nserr];
+      if (compiler) {
+        ps = [compiler newComputePipelineStateWithDescriptor:pdesc
+                                              compilerTaskOptions:nil
+                                                        error:&nserr];
+      }
     }
-    id<MTLComputePipelineState> ps = [impl_->device newComputePipelineStateWithFunction:fn error:&nserr];
+    if (!ps) {
+      /* fall back to the classic path (also for pre-26 floors) */
+      nserr = nil;
+      id<MTLFunction> fn = [impl_->library newFunctionWithName:[NSString stringWithUTF8String:name]];
+      if (!fn) {
+        if (error) *error = std::string("kernel '") + name + "' not found in library";
+        return false;
+      }
+      ps = [impl_->device newComputePipelineStateWithFunction:fn error:&nserr];
+    }
     if (!ps) {
       if (error) {
         *error = std::string("pipeline for '") + name + "' failed: ";
@@ -338,6 +379,186 @@ bool MetalContext::kernel_run_batch(const std::vector<KernelDispatch> &dispatche
   }
   return true;
 }
+
+bool MetalContext::icb_encode(
+    const std::vector<KernelDispatch> &dispatches,
+    const std::vector<IcbPatchSpec> &patch_specs, uint64_t *icb_id,
+    std::vector<IcbPatchSlot> *slots, std::string *error) {
+  @autoreleasepool {
+    if (!impl_->device) {
+      if (error) *error = "context not created";
+      return false;
+    }
+    const uint32_t n = uint32_t(dispatches.size());
+    if (!n) {
+      if (error) *error = "empty dispatch queue";
+      return false;
+    }
+    /* args pool: 16B-aligned slot per (dispatch, arg); max 8 args each */
+    constexpr uint64_t kSlotBytes = 128; /* 8 args x 16B */
+    const uint64_t pool_bytes = n * kSlotBytes;
+    id<MTLBuffer> pool =
+        [impl_->device newBufferWithLength:(NSUInteger)pool_bytes
+                                    options:MTLResourceStorageModeShared];
+    if (!pool) {
+      if (error) *error = "ICB args pool allocation failed";
+      return false;
+    }
+    /* resolve every pipeline up front so a missing kernel fails here */
+    std::vector<id<MTLComputePipelineState>> pss(n, nil);
+    for (uint32_t i = 0; i < n; ++i) {
+      auto it = impl_->pipelines.find(dispatches[i].name);
+      if (it == impl_->pipelines.end()) {
+        if (error)
+          *error = "kernel '" + dispatches[i].name + "' not loaded";
+        return false;
+      }
+      pss[i] = it->second;
+    }
+    MTLIndirectCommandBufferDescriptor *desc =
+        [[MTLIndirectCommandBufferDescriptor alloc] init];
+    desc.commandTypes = MTLIndirectCommandTypeConcurrentDispatchThreads;
+    desc.inheritPipelineState = NO;
+    desc.inheritBuffers = NO;
+    desc.maxKernelBufferBindCount = 16;
+    id<MTLIndirectCommandBuffer> icb =
+        [impl_->device newIndirectCommandBufferWithDescriptor:desc
+                                                maxCommandCount:(NSUInteger)n
+                                                        options:MTLResourceStorageModePrivate];
+    if (!icb) {
+      if (error) *error = "indirect command buffer allocation failed";
+      return false;
+    }
+    if (icb.size != n) {
+      if (error) *error = "icb size mismatch";
+      return false;
+    }
+    /* REQUIRED on this driver (macOS 26 / AGX G16X): every pipeline AND
+     * every bound buffer (incl. the args pool) must be resident during
+     * execution -- without the buffers in the set, commands complete
+     * with zero writes. MTLResource conforms to MTLAllocation. */
+    id<MTLResidencySet> residency = nil;
+    {
+      NSError *nserr = nil;
+      MTLResidencySetDescriptor *rdesc =
+          [[MTLResidencySetDescriptor alloc] init];
+      rdesc.initialCapacity = pss.size() + dispatches.size();
+      residency = [impl_->device newResidencySetWithDescriptor:rdesc
+                                                          error:&nserr];
+      if (!residency) {
+        if (error) {
+          *error = "residency set creation failed: ";
+          *error += nserr.localizedDescription.UTF8String ?: "?";
+        }
+        return false;
+      }
+      for (id<MTLComputePipelineState> ps : pss) {
+        [residency addAllocation:ps];
+      }
+      NSMutableArray<id<MTLBuffer>> *res =
+          [NSMutableArray arrayWithCapacity:dispatches.size() + 1];
+      [res addObject:pool];
+      for (const auto &kd : dispatches) {
+        for (uint64_t bid : kd.buffers) {
+          auto bi = impl_->buffers.find(bid);
+          if (bi != impl_->buffers.end() &&
+              ![res containsObject:bi->second]) {
+            [res addObject:bi->second];
+          }
+        }
+      }
+      for (id<MTLBuffer> b in res) [residency addAllocation:b];
+      [residency commit];
+      [residency requestResidency];
+    }
+    uint8_t *poolp = static_cast<uint8_t *>(pool.contents);
+    for (uint32_t d = 0; d < n; ++d) {
+      const KernelDispatch &kd = dispatches[d];
+      id<MTLIndirectComputeCommand> cmd = [icb indirectComputeCommandAtIndex:d];
+      [cmd setComputePipelineState:pss[d]];
+      for (size_t i = 0; i < kd.buffers.size(); ++i) {
+        auto bi = impl_->buffers.find(kd.buffers[i]);
+        if (bi == impl_->buffers.end()) {
+          if (error) *error = "bad buffer id in ICB queue";
+          return false;
+        }
+        const uint64_t off = i < kd.offsets.size() ? kd.offsets[i] : 0;
+        [cmd setKernelBuffer:bi->second offset:(NSUInteger)off atIndex:i];
+      }
+      for (size_t j = 0; j < kd.args.size(); ++j) {
+        const uint64_t slot = uint64_t(d) * kSlotBytes + uint64_t(j) * 16;
+        std::memcpy(poolp + slot, kd.args[j].data(), kd.args[j].size());
+        [cmd setKernelBuffer:pool offset:(NSUInteger)slot
+                     atIndex:kd.buffers.size() + j];
+      }
+      [cmd concurrentDispatchThreads:MTLSizeMake((NSUInteger)kd.grid, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake((NSUInteger)kd.group, 1, 1)];
+    }
+    /* mark the position-dependent fields for per-token patching */
+    if (slots) {
+      slots->clear();
+      for (const auto &s : patch_specs) {
+        if (s.dispatch >= n || s.arg >= dispatches[s.dispatch].args.size()) {
+          if (error) *error = "bad patch spec in IB encode";
+          return false;
+        }
+        IcbPatchSlot slot;
+        slot.pool_offset = uint64_t(s.dispatch) * kSlotBytes +
+                           uint64_t(s.arg) * 16 + s.byte_off;
+        slot.kind = s.kind;
+        slots->push_back(slot);
+      }
+    }
+    const uint64_t id = impl_->next_icb_id++;
+    impl_->icbs[id] = {icb, pool, residency, n};
+    if (icb_id) *icb_id = id;
+    return true;
+  }
+}
+
+uint8_t *MetalContext::icb_pool_ptr(uint64_t icb_id) {
+  auto it = impl_->icbs.find(icb_id);
+  return it == impl_->icbs.end()
+             ? nullptr
+             : static_cast<uint8_t *>(it->second.pool.contents);
+}
+
+bool MetalContext::icb_execute(uint64_t icb_id, std::string *error,
+                               double *gpu_seconds) {
+  @autoreleasepool {
+    auto it = impl_->icbs.find(icb_id);
+    if (it == impl_->icbs.end()) {
+      if (error) *error = "bad icb id";
+      return false;
+    }
+    id<MTLCommandBuffer> cb = [impl_->queue commandBuffer];
+    if (it->second.residency) {
+      [cb useResidencySet:it->second.residency];
+    }
+    id<MTLComputeCommandEncoder> enc =
+        [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeSerial];
+    [enc executeCommandsInBuffer:it->second.icb
+                       withRange:NSMakeRange(0, it->second.n)];
+    [enc endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    if (cb.status != MTLCommandBufferStatusCompleted) {
+      if (error) {
+        *error = "icb execute: status ";
+        *error += std::to_string(int(cb.status));
+        NSString *d = cb.error.localizedDescription;
+        if (d) *error += d.UTF8String;
+      }
+      return false;
+    }
+    if (gpu_seconds) {
+      *gpu_seconds = [cb GPUEndTime] - [cb GPUStartTime];
+    }
+  }
+  return true;
+}
+
+void MetalContext::icb_release(uint64_t icb_id) { impl_->icbs.erase(icb_id); }
 
 bool MetalContext::selftest(std::string *error, double *ms_submit_to_wait) {
   @autoreleasepool {
