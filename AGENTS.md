@@ -25,7 +25,8 @@ cmake --build build -j 8                      # expect: 0 errors
 # 4. per-layer GPU-vs-CPU-mirror gate (both models)
 ./build/amg fwdcmp ~/.ollama/models/blobs/sha256-85e4a5b7b8ef0e48af0e8658f5aaab9c2324c76c1641493f4d1e25fce54b18b9
 ./build/amg fwdcmp bench/models/qwen3-30b-a3b-q4km/Qwen3-30B-A3B-Q4_K_M.gguf
-#    ICB vs classic A/B: prefix AMG_CLASSIC_QUEUE=1
+#    ICB vs classic A/B: prefix AMG_ICB_QUEUE=1 (ICB is opt-in --
+#    classic is the default since the 2026-12-08 A/B).
 
 # 5. batched verify gate
 ./build/amg fwdcmp-batch <same model paths as above>
@@ -76,7 +77,8 @@ Notes:
 
 | Variable | Effect |
 |---|---|
-| `AMG_CLASSIC_QUEUE=1` | classic per-token re-encode path (A/B vs ICB) |
+| `AMG_ICB_QUEUE=1` | ICB pre-encoded path (opt-in; classic is the default since the 2026-12-08 A/B: 1.7x regression on 30B) |
+| `AMG_CLASSIC_QUEUE=1` | legacy force-classic (now a no-op — classic is already the default; kept so old scripts keep working) |
 | `AMG_DEBUG_DUMP=1` | per-layer dbg dumps incl. `f norm` / `f logits` |
 | `AMG_DEBUG_TIME` | per-phase GPU timing |
 | `AMG_DUMP_QUEUE` | dump the built dispatch queue |

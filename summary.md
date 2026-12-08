@@ -120,12 +120,12 @@ self-consistent test could see.
 - 30B-A3B: ~85 tok/s / 12.5 ms/token classic path (2026-12-08 A/B,
   quiet machine), target 131.8 / 7.6 ms. **ICB pre-encoding verdict:
   wash on 4B (89-91 vs 87-90), 1.7x REGRESSION on 30B (49 vs 84-88
-  tok/s; GPU 19-20 vs 12.5 ms/token despite >97% GPU busy). Default
-  to the classic per-token re-encode path until the ICB submit/barrier
-  overhead is redesigned (first suspect: setBarrier per command);
-  `AMG_CLASSIC_QUEUE=1` still flips explicitly.** Debug arc root
-  causes (buffer-id collision, ICB ordering race) are fixed and
-  documented in AGENTS.md gotchas.
+  tok/s; GPU 19-20 vs 12.5 ms/token despite >97% GPU busy). The
+  classic per-token re-encode path IS the runtime default now;
+  ICB is opt-in via `AMG_ICB_QUEUE=1` until the submit/barrier
+  overhead is redesigned (first suspect: setBarrier per command).**
+  Debug arc root causes (buffer-id collision, ICB ordering race) are
+  fixed and documented in AGENTS.md gotchas.
 - Spec decode: mechanism done + verified; perf break-even on 4B.
 
 ## Repo layout

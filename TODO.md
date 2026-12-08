@@ -43,11 +43,11 @@ Remaining levers for the last 2.3 ms (in expected-value order):
    command overhead itself on the 30B dispatch count. Next probe if
    revisited: relax barriers to only true data dependencies
    (kv_write -> flash and the layer boundaries), keep everything else
-   concurrent. Until then `AMG_CLASSIC_QUEUE=1` behaviour is the
-   performance default; consider flipping the default instead of
-   carrying the env flag.
+   concurrent. Until the barrier design is revisited the runtime
+   default IS the classic path (2026-12-08 flip; ICB opt-in via
+   `AMG_ICB_QUEUE=1`).
    **Status: implemented + A/B'd (2026-12-08); perf verdict above.
-   Kept behind `AMG_CLASSIC_QUEUE=1` for A/B.** Platform recipe (macOS 26 / AGX
+   Runtime: classic default, ICB opt-in via `AMG_ICB_QUEUE=1`.** Platform recipe (macOS 26 / AGX
    G16X, all three parts required):
    (a) pipelines via `[device newCompilerWithDescriptor:]` with
    `supportIndirectCommandBuffers` enabled — classic
@@ -64,8 +64,7 @@ Remaining levers for the last 2.3 ms (in expected-value order):
    with memcpys before each `icb_execute`, bound as an extra buffer on
    the three position-carrying kernels (`amg_qknorm_rope_f32`,
    `amg_kv_write_f32`, `amg_attn_flash_f32`). All other args are static
-   and freeze harmlessly. `AMG_CLASSIC_QUEUE=1` forces the classic
-   re-encode path for A/B.
+   and freeze harmlessly. A/B now via `AMG_ICB_QUEUE=1` (opt-in).
    **RESOLVED 2026-12-08 (commit `metal: fix two dispatch-correctness
    bugs behind the zero-write flap`): TWO bugs, not process context.**
    1. Buffer-id collision: `next_buffer_id` started at 1, the same id

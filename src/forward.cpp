@@ -558,17 +558,26 @@ bool forward_once(const ModelGraph &g, const ModelHyperparams &hp,
      * buffer; per token, rewrite the position scalars in the args pool
      * (shared storage -- plain memcpys) and execute the whole ICB with a
      * single submit. Grids are baked at encode, so a queue with any
-     * kGridNpos patch can't use it; AMG_CLASSIC_QUEUE=1 forces the
-     * classic per-token re-encode for A/B. */
-    static const bool classic_queue = [] {
-      const char *e = getenv("AMG_CLASSIC_QUEUE");
-      return e && e[0] == '1';
+     * kGridNpos patch can't use it. 2026-12-08 A/B: ICB is a wash on 4B
+     * and a 1.7x regression on 30B (setBarrier-per-command serializes
+     * what the classic path pipelines) -- classic per-token re-encode
+     * is the DEFAULT; ICB is opt-in for A/B via AMG_ICB_QUEUE=1.
+     * AMG_CLASSIC_QUEUE=1 is still honored (legacy force-classic). */
+    static const bool icb_queue = [] {
+      const char *e = getenv("AMG_ICB_QUEUE");
+      if (e && e[0] == '1') return true;
+      /* legacy: AMG_CLASSIC_QUEUE=1 also forces classic (no-op now) */
+      return false;
     }();
     bool has_grid_npos = false;
     for (const auto &p : patches) {
       if (p.kind == ForwardQueue::kGridNpos) has_grid_npos = true;
     }
-    const bool icb_active = !classic_queue && !has_grid_npos;
+    static const bool legacy_classic = [] {
+      const char *e = getenv("AMG_CLASSIC_QUEUE");
+      return e && e[0] == '1';
+    }();
+    const bool icb_active = icb_queue && !legacy_classic && !has_grid_npos;
     if (icb_active && !Q->icb_encoded) {
       /* The live position block is created at queue-build time (both
        * paths) and patched per token below, so no args-pool patch specs
