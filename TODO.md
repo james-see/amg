@@ -86,20 +86,26 @@ Remaining levers for the last 2.3 ms (in expected-value order):
      1. `amg fwdcmp` 4B, then 30B (per-layer ≤1e-4, both paths).
         **DONE.** (Goldens also done: 4B 5/5.)
      2. Goldens: 4B 5/5, 30B 4/5 + documented tie. **DONE (4B 5/5).**
-     3. A/B bench ICB vs classic (`AMG_CLASSIC_QUEUE=1`) on 4B + 30B;
-        expect ~150 tok/s on 4B (seen: 150.5 vs 106) and the 30B to
-        close most of the 2.3 ms gap toward 131.8. **NEXT UP** —
-        blocked on machine noise 2026-12-08 16:52–: load ~60–80 with
-        76% idle CPU (no user CPU hog; fork storm from sync daemons).
-        Under that load 4B decode flapped 24.2→4.6→11.6→12.8 tok/s,
-        GPU-time/token itself 20→41 ms (5× spread overruns any A/B
-        delta). Postponed until load < 5. Post-CI-fix extra gates
-        (qualifier change): fwdcmp 4B ICB+classic all layers match;
-        30B all layers match; test_metal/test_kernels green; CI green
-        first time since Dec 5 (`ac7508e`). CI lessons in AGENTS.md
-        "Commit hygiene": runner = Paravirtual pre-Apple9, no
-        MTLResidencySet, small max_buffer_length — capability-gate
-        probes, mark SKIPPED.
+     3. A/B bench ICB vs classic (`AMG_CLASSIC_QUEUE=1`) on 4B + 30B.
+        **DONE 2026-12-08 ~18:17, quiet machine (load 3-4, canary
+        ~4.0 ms). RESULT: ICB is a wash on 4B and a 1.7x REGRESSION
+        on 30B - the P3.2 ICB lever is a net loss in decode wall
+        time, revisit design before any "ICB pending A/B" claim.**
+        - 4B (10.87 ms/token GPU, GPU busy 97%):
+          ICB 89.2/89.0/91.4 vs classic 90.2/87.6/90.0 tok/s - equal.
+        - 30B wall tok/s: ICB 48.0/45.5/48.4/51.0/51.1/48.7/49.4
+          (GPU 20.48/19.28 ms/token, 98% busy) vs classic
+          77.7/87.6/77.6/89.0/85.0/84.9 (GPU 12.45 ms/token, 97%).
+          ICB ~49 tok/s vs classic ~84-88: 1.7x slower on wall AND
+          gpu-time (19-20 vs 12.5 ms/token).
+        - Machine-noise episode (16:52-18:00): load ~60-80 w/ 76% idle
+          CPU, fork storm from sync daemons; 4B decode flapped
+          24.2→4.6→11.6→12.8 tok/s. All benches above re-ran after
+          load settled <5. Post-CI-fix gates (qualifier change):
+          fwdcmp 4B ICB+classic + 30B all layers match; CI green
+          first time since Dec 5 (`ac7508e`; CI lessons in AGENTS.md
+          "Commit hygiene": Paravirtual pre-Apple9 runner, capability-
+          gate all probes).
      4. Commit everything (metal.hpp/.mm, forward.hpp/.cpp,
         amg_ops.metal, tests) with this recipe in the commit message.
         **DONE** (dispatch fixes; recipe in AGENTS.md gotchas).
