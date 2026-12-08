@@ -1091,8 +1091,8 @@ kernel void amg_kv_write_f32(const device float *k [[buffer(0)]],
                              const device float *v [[buffer(1)]],
                              device float *kc [[buffer(2)]],
                              device float *vc [[buffer(3)]],
-                             constant uint32_t &row_floats [[buffer(4)]],
-                             const device uint32_t *pos_blk [[buffer(5)]], /* [n_pos, pos, posf] */
+                             const device uint32_t *pos_blk [[buffer(4)]], /* [n_pos, pos, posf] */
+                             constant uint32_t &row_floats [[buffer(5)]],
                              uint t [[thread_position_in_grid]]) {
     if (t >= row_floats) return;
     const uint32_t pos = pos_blk[1];
@@ -1633,7 +1633,7 @@ kernel void amg_qknorm_rope_f32(device float *q [[buffer(0)]],
                                 uint gid [[thread_position_in_grid]],
                                 uint lane [[thread_position_in_threadgroup]],
                                 uint lsid [[thread_index_in_simdgroup]]) {
-    const float posf = pos_blk[1];
+    const float posf = pos_blk[2];
     const uint nq = cfg.x, nkv = cfg.y, hd = cfg.z;
     const uint nheads = nq + nkv;
     const uint h = gid / hd;

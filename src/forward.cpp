@@ -190,6 +190,16 @@ bool forward_once(const ModelGraph &g, const ModelHyperparams &hp,
     auto note = [&](uint8_t kind, uint32_t arg_index) {
       patches.push_back({uint32_t(q.size() - 1), arg_index, kind});
     };
+    /* Position state for the three position-carrying kernels travels
+     * through one live device-space block, [n_pos, pos, posf], patched per
+     * token. Classic ICBs freeze `constant` args at encode time, so the
+     * block is the single source of position for both the ICB path and
+     * the classic (AMG_CLASSIC_QUEUE=1) re-encode path. */
+    if (!Q->pos_block) {
+      Q->pos_block = ctx.buffer_create(16, nullptr, err);
+      if (!Q->pos_block)
+        return fail("pos block allocation failed");
+    }
 
   /* Weighted RMSNorm (single vector, weight length == n). */
   auto rmsnorm = [&](const TensorRef *w, uint64_t xin, uint64_t yout) {
@@ -305,30 +315,27 @@ bool forward_once(const ModelGraph &g, const ModelHyperparams &hp,
     {
       const uint32_t qk_cfg[4] = {nq, nkv, hd, 0};
       const float eps = float(hp.rms_eps);
-      push("amg_qknorm_rope_f32", {aid, aid, aid, aid},
+      push("amg_qknorm_rope_f32", {aid, aid, aid, aid, Q->pos_block},
            {A + L.q, A + L.k, W + attn_q_norm->arena_offset,
-            W + attn_k_norm->arena_offset},
+            W + attn_k_norm->arena_offset, 0},
            {bytes(qk_cfg, 16), bytes(&eps, 4), bytes(&theta, 4)},
            uint64_t(nq + nkv) * hd, hd);
     }
-    note(ForwardQueue::kPosF32, 2);
 
     /* KV write, on-GPU (P2: no CPU work inside the step) */
-    push("amg_kv_write_f32", {aid, aid, aid, aid},
-         {A + L.k, A + L.v, L.kv_k(l), L.kv_v(l)},
+    push("amg_kv_write_f32", {aid, aid, aid, aid, Q->pos_block},
+         {A + L.k, A + L.v, L.kv_k(l), L.kv_v(l), 0},
          {bytes(&kv_row_floats, 4)}, kv_row_floats, 64);
-    note(ForwardQueue::kPosU32, 1);
 
     /* P3.2: flash-decode attention — scores + softmax + av fused into one
      * dispatch per layer (tiled online softmax, register accumulators).
      * cfg = {nq, nkv, hd, 0}; n_pos comes from the live pos block. */
     {
       const uint32_t fl_cfg[4] = {nq, nkv, hd, 0};
-      push("amg_attn_flash_f32", {aid, aid, aid, aid},
-           {A + L.q, L.kv_k(l), L.kv_v(l), A + L.attn},
+      push("amg_attn_flash_f32", {aid, aid, aid, aid, Q->pos_block},
+           {A + L.q, L.kv_k(l), L.kv_v(l), A + L.attn, 0},
            {bytes(fl_cfg, 16), bytes(&scale, 4)},
            uint64_t(nq) * hd, hd);
-      note(ForwardQueue::kNposQuadU32, 0); /* cfg.w = n_pos */
     }
     /* P3.2: o-projection accumulates into the residual stream (fused
      * add). Falls back to gemv + add for non-q4_k o tensors. */
@@ -444,11 +451,38 @@ bool forward_once(const ModelGraph &g, const ModelHyperparams &hp,
 
     if (snap) {
       /* Snapshots need per-step completion; fall back to batched-with-sync
-       * by flushing the queue here (fwdcmp debug mode only). */
-      if (!ctx.kernel_run_batch(q, err)) return false;
+       * by flushing the queue here (fwdcmp debug mode only). The three
+       * position-carrying kernels read position from the live pos block,
+       * so patch it before every flush. */
+      {
+        const uint32_t pos_u32s = pos;
+        const float posf_snap = float(pos);
+        uint8_t *blk = static_cast<uint8_t *>(
+            ctx.buffer_contents(Q->pos_block));
+        const uint32_t npos_now = pos + 1;
+        std::memcpy(blk + 0, &npos_now, 4);
+        std::memcpy(blk + 4, &pos_u32s, 4);
+        std::memcpy(blk + 8, &posf_snap, 4);
+      }
+      {
+        double lgpu2 = 0.0;
+        if (!ctx.kernel_run_batch(q, err, &lgpu2)) return false;
+        std::fprintf(stderr, " SNAPFLUSH l=%u q=%zu gpu=%.3fms\n", l, q.size(),
+                     lgpu2 * 1e3);
+      }
       if (debug_dump() && l == 0) {
+        std::fprintf(stderr, " FLUSH0 d0=%s bufs=%zu offs=%llu,%llu,%llu args%d\n",
+                     q[0].name.c_str(), q[0].buffers.size(),
+                     (unsigned long long)q[0].offsets[0],
+                     (unsigned long long)q[0].offsets[1],
+                     (unsigned long long)q[0].offsets[2],
+                     int(q[0].args.size()));
+        for (auto &a : q[0].args) {
+          std::fprintf(stderr, "   arg:");
+          for (uint8_t b : a) std::fprintf(stderr, " %02x", b);
+          std::fprintf(stderr, "\n");
+        }
         {
-          /* dump ffn_gate arena row-0: expect fp32 (d*s, d*mn) pairs */
           const TensorRef *fg2 = g.find("blk.0.ffn_gate.weight");
           const float *sc0 = reinterpret_cast<const float *>(
               arena + W + fg2->arena_offset);
@@ -514,6 +548,14 @@ bool forward_once(const ModelGraph &g, const ModelHyperparams &hp,
   if (Q->built) {
     const uint32_t n_pos_now = pos + 1;
     const float pos_now = float(pos);
+    /* One patch serves both the ICB execute and the classic re-encode. */
+    {
+      const uint32_t pos_u32 = pos;
+      uint8_t *blk = static_cast<uint8_t *>(ctx.buffer_contents(Q->pos_block));
+      std::memcpy(blk + 0, &n_pos_now, 4);
+      std::memcpy(blk + 4, &pos_u32, 4);
+      std::memcpy(blk + 8, &pos_now, 4);
+    }
 
     /* P3.2 ICB path: encode the queue ONCE into an indirect command
      * buffer; per token, rewrite the position scalars in the args pool
@@ -531,21 +573,9 @@ bool forward_once(const ModelGraph &g, const ModelHyperparams &hp,
     }
     const bool icb_active = !classic_queue && !has_grid_npos;
     if (icb_active && !Q->icb_encoded) {
-      /* Live position block for the ICB path: [n_pos, pos, posf] in
-       * arena, device-space, patched before every execute (classic ICBs
-       * freeze `constant` args at encode). */
-      if (!Q->pos_block) {
-        Q->pos_block = ctx.buffer_create(16, nullptr, err);
-        if (!Q->pos_block)
-          return fail(*err);
-      }
-      {
-        const float posf0 = float(pos);
-        uint8_t *blk = static_cast<uint8_t *>(ctx.buffer_contents(Q->pos_block));
-        std::memcpy(blk + 0, &n_pos_now, 4);
-        std::memcpy(blk + 4, &pos_now, 4);
-        std::memcpy(blk + 8, &posf0, 4);
-      }
+      /* The live position block is created at queue-build time (both
+       * paths) and patched per token below, so no args-pool patch specs
+       * are needed. */
       std::vector<KernelDispatch> disps;
       disps.reserve(q.size());
       for (const auto &d : q) {
@@ -559,12 +589,6 @@ bool forward_once(const ModelGraph &g, const ModelHyperparams &hp,
         }
         for (const auto &a : d.args)
           k.args.push_back(a);
-        const std::string &nm = d.name;
-        if (nm == "amg_qknorm_rope_f32" || nm == "amg_kv_write_f32" ||
-            nm == "amg_attn_flash_f32") {
-          k.buffers.push_back(Q->pos_block);
-          k.offsets.push_back(0);
-        }
         disps.push_back(std::move(k));
       }
       /* Position state now travels through the live block, so no pool
@@ -589,14 +613,18 @@ bool forward_once(const ModelGraph &g, const ModelHyperparams &hp,
       }
     }
     if (icb_active) {
-      /* Patch the live position block and replay. */
-      const float posf = float(pos);
-      uint8_t *blk = static_cast<uint8_t *>(ctx.buffer_contents(Q->pos_block));
-      std::memcpy(blk + 0, &n_pos_now, 4);
-      std::memcpy(blk + 4, &pos_now, 4);
-      std::memcpy(blk + 8, &posf, 4);
+      /* Position state was patched into the block once, above. */
       const bool ok = ctx.icb_execute(Q->icb_id, err, gpu_seconds);
       if (debug_dump()) {
+        const uint8_t *pb = static_cast<const uint8_t *>(
+            ctx.buffer_contents(Q->pos_block));
+        std::fprintf(stderr, "  pos_blk:");
+        for (int i = 0; i < 16; ++i) std::fprintf(stderr, " %02x", pb[i]);
+        std::uint32_t w0, w1; float w2;
+        std::memcpy(&w0, pb + 0, 4);
+        std::memcpy(&w1, pb + 4, 4);
+        std::memcpy(&w2, pb + 8, 4);
+        std::fprintf(stderr, "  [n_pos=%u pos=%u posf=%g]\n", w0, w1, w2);
         dbg("f norm", arena, A + L.norm, hp.embedding_length);
         dbg("f logits", arena, A + L.logits, 64);
       }
@@ -739,6 +767,21 @@ bool forward_batch(const ModelGraph &g, const ModelHyperparams &hp,
   }
 
   if (debug_dump()) {
+    std::fprintf(stderr,
+                 " LAYOUT act=%llu kv=%llu x=%llu h=%llu q=%llu k=%llu v=%llu "
+                 "attn=%llu o=%llu norm=%llu logits=%llu bx=%llu bh=%llu "
+                 "bq=%llu bnorm=%llu blogits=%llu bscores=%llu "
+                 "moe_rlogits=%llu\n",
+                 (unsigned long long)L.act_base, (unsigned long long)L.kv_base,
+                 (unsigned long long)L.x, (unsigned long long)L.h,
+                 (unsigned long long)L.q, (unsigned long long)L.k,
+                 (unsigned long long)L.v, (unsigned long long)L.attn,
+                 (unsigned long long)L.o, (unsigned long long)L.norm,
+                 (unsigned long long)L.logits, (unsigned long long)L.bx,
+                 (unsigned long long)L.bh, (unsigned long long)L.bq,
+                 (unsigned long long)L.bnorm, (unsigned long long)L.blogits,
+                 (unsigned long long)L.bscores,
+                 (unsigned long long)L.moe_rlogits);
     const float *bxp = reinterpret_cast<const float *>(arena + L.act_base + L.bx);
     double mx = 0.0;
     for (uint32_t i = 0; i < m_count * hp.embedding_length; ++i) {
@@ -845,6 +888,16 @@ bool forward_batch(const ModelGraph &g, const ModelHyperparams &hp,
 
     rmsnorm_b(attn_norm, L.bx, L.bh);
     if (!gemm_b(attn_q, L.bh, L.bq)) return false;
+    if (debug_dump() && getenv("AMG_BATCH_EARLY")) {
+      /* TEMP diagnostic: run rmsnorm+qgemm alone, dump bq before qknorm. */
+      double lgpu0 = 0.0;
+      if (!ctx.kernel_run_batch(q, err, &lgpu0)) return false;
+      for (uint32_t m = 0; m < M; ++m) {
+        std::string t = "b qearly@" + std::to_string(m);
+        dbg(t.c_str(), arena, A + L.bq + uint64_t(m) * nq * hd * 4, nq * hd);
+      }
+      q.clear();
+    }
     if (!gemm_b(attn_k, L.bh, L.bk)) return false;
     if (!gemm_b(attn_v, L.bh, L.bv)) return false;
 
@@ -887,6 +940,7 @@ bool forward_batch(const ModelGraph &g, const ModelHyperparams &hp,
            {bytes(attn_cfg, 16), bytes(&M, 4), bytes(&scale, 4)},
            uint64_t(M) * nq * n_max, 64);
       if (l == 0 && debug_dump()) {
+        std::fprintf(stderr, " FLUSH rawsc q.size=%zu\n", q.size());
         if (!ctx.kernel_run_batch(q, err)) return false;
         for (uint32_t m = 0; m < M; ++m) {
           std::string t = "b rawsc@" + std::to_string(m) + "h0";
@@ -937,6 +991,7 @@ bool forward_batch(const ModelGraph &g, const ModelHyperparams &hp,
       /* per-layer flush so intermediates are readable (also: per-layer GPU
        * timing, printed when AMG_DEBUG_TIME=1) */
       double lgpu = 0.0;
+      std::fprintf(stderr, " FLUSH layer%u q.size=%zu\n", l, q.size());
       if (!ctx.kernel_run_batch(q, err, &lgpu)) return false;
       static const bool dbg_time = [] {
         const char *e = getenv("AMG_DEBUG_TIME");

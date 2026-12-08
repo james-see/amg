@@ -241,6 +241,82 @@ int main() {
     ctx.buffer_release(pat_b);
   }
 
+  /* replica probe: model-geometry d0 -- one arena-scale buffer, exact
+   * model offsets, rmsnorm_multi grid128/group128, via kernel_run_batch.
+   * Decides between a geometry/binding bug and an app-path bug. */
+  {
+    CHECK(ctx.kernel_load("amg_rmsnorm_multi_f32", &err));
+    const uint32_t n = 2560, n_vec = 1;
+    const float eps = 1e-6f;
+    const uint64_t off_x = 3842572288ull, off_w = 388966400ull,
+                   off_y = 3842582528ull;
+    const uint64_t bytes = off_y + n * 4 + 4096; /* arena scale (~3.6 GiB) */
+    const uint64_t ab = ctx.buffer_create(bytes, nullptr, &err);
+    CHECK(ab != 0);
+    std::vector<float> xv(n), wv(n), ref(n), got(n, 0);
+    for (uint32_t i = 0; i < n; ++i) {
+      xv[i] = -0.5f + float(i % 13) / 13.0f;
+      wv[i] = 0.5f + float(i % 7) / 7.0f;
+    }
+    double ss = 0;
+    for (uint32_t i = 0; i < n; ++i) ss += double(xv[i]) * double(xv[i]);
+    const float inv = float(1.0 / std::sqrt(ss / n + eps));
+    for (uint32_t i = 0; i < n; ++i) ref[i] = xv[i] * inv * wv[i];
+    std::memcpy(static_cast<uint8_t *>(ctx.buffer_contents(ab)) + off_x,
+                xv.data(), n * 4);
+    std::memcpy(static_cast<uint8_t *>(ctx.buffer_contents(ab)) + off_w,
+                wv.data(), n * 4);
+    amg::KernelDispatch d0;
+    d0.name = "amg_rmsnorm_multi_f32";
+    d0.buffers = {ab, ab, ab};
+    d0.offsets = {off_x, off_w, off_y};
+    const uint32_t nn = n, one = 1;
+    auto mk4 = [&](const void *p) {
+      return std::vector<uint8_t>(static_cast<const uint8_t *>(p),
+                                  static_cast<const uint8_t *>(p) + 4);
+    };
+    d0.args = {mk4(&nn), mk4(&one), mk4(&eps), mk4(&nn)};
+    d0.grid = 128;
+    d0.group = 128;
+    double gpu0 = 0.0;
+    CHECK(ctx.kernel_run_batch({d0}, &err, &gpu0));
+    std::memcpy(got.data(),
+                static_cast<const uint8_t *>(ctx.buffer_contents(ab)) +
+                    off_y,
+                n * 4);
+    uint64_t abad = 0;
+    double aworst = 0;
+    for (uint32_t i = 0; i < n; ++i) {
+      const double e = std::fabs(double(got[i]) - double(ref[i]));
+      if (e > aworst) aworst = e;
+      if (e > 1e-4) ++abad;
+    }
+    std::printf("arena replica (classic batch): worst %.3g, %llu bad\n",
+                aworst, (unsigned long long)abad);
+    CHECK(abad == 0);
+    /* same dispatch via ICB */
+    uint64_t ricb = 0;
+    std::vector<amg::IcbPatchSlot> rslots;
+    CHECK(ctx.icb_encode({d0}, {}, &ricb, &rslots, &err));
+    CHECK(ctx.icb_execute(ricb, &err));
+    std::memcpy(got.data(),
+                static_cast<const uint8_t *>(ctx.buffer_contents(ab)) +
+                    off_y,
+                n * 4);
+    abad = 0;
+    aworst = 0;
+    for (uint32_t i = 0; i < n; ++i) {
+      const double e = std::fabs(double(got[i]) - double(ref[i]));
+      if (e > aworst) aworst = e;
+      if (e > 1e-4) ++abad;
+    }
+    std::printf("arena replica (icb): worst %.3g, %llu bad\n", aworst,
+                (unsigned long long)abad);
+    CHECK(abad == 0);
+    ctx.icb_release(ricb);
+    ctx.buffer_release(ab);
+  }
+
   if (g_failures) {
     std::fprintf(stderr, "test_metal: %d check(s) failed\n", g_failures);
     return 1;

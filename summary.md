@@ -1,6 +1,6 @@
 # amg — state of the project (summary)
 
-*Updated 2026-12-07, after P3.2 (kernel fusion + pre-decoded scales) and the
+*Updated 2026-12-08, after P3.2 (kernel fusion + pre-decoded scales) and the
 ICB implementation. Working notes and phase history live in
 [`project-plan.md`](project-plan.md) (§14 is the process log); this file is
 the snapshot of what exists today.*
@@ -119,8 +119,9 @@ self-consistent test could see.
   returns.
 - 30B-A3B: ~100 tok/s / 9.9 ms/token (pre12+pre14, stable ×3), target
   131.8 / 7.6 ms. Remaining levers ranked in [`TODO.md`](TODO.md).
-  ICB pre-encoding implemented (see TODO item 8 for the platform recipe);
-  A/B numbers pending.
+  ICB pre-encoding implemented; tests green, full-model run blocked by a
+  process-context zero-write being isolated (see TODO item 8 and
+  project-plan.md §14 for the live debugging arc). A/B numbers pending.
 - Spec decode: mechanism done + verified; perf break-even on 4B.
 
 ## Repo layout

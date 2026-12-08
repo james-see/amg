@@ -54,27 +54,35 @@ Remaining levers for the last 2.3 ms (in expected-value order):
    `amg_kv_write_f32`, `amg_attn_flash_f32`). All other args are static
    and freeze harmlessly. `AMG_CLASSIC_QUEUE=1` forces the classic
    re-encode path for A/B.
-   **Status 2026-12-07 (end of day): mechanism green, 3 test checks open.**
-   - `test_metal`: ALL checks passed (1-command probe, serial ordering,
-     multi-arg pool bindings, patch probes: constant FROZEN / device
-     ptr LIVE).
-   - `test_kernels`: 3 checks fail deterministically after the
-     buffer-index fix (pos block moved to `[[buffer(4)]]` in
-     `amg_qknorm_rope_f32` and `amg_attn_flash_f32`, which also fixed
-     the former hang): qknorm_rope q (worst 2.13), k (worst 1.86),
-     flash (worst 0.00729). Cause: the test's CPU reference / binding
-     order still assumes the old `constant`-arg layout.
-   - Next steps, in order:
-     1. Align `tests/test_kernels.cpp` with the new param order: the
-        pos block is buffer index 4 in both kernels; the CPU reference
-        must use the same `posf`/`n_pos` values written into the block
-        (qr_npos=130, qr_pos=3, posf=3.0). One verification run only.
-     2. `amg fwdcmp` 4B, then 30B (per-layer ≤1e-4, both paths).
-     3. Goldens: 4B 5/5, 30B 4/5 + documented tie.
-     4. A/B bench ICB vs classic (`AMG_CLASSIC_QUEUE=1`) on 4B + 30B;
+   **Status 2026-12-08 (post debugging arc): tests green, app blocked at
+   a zero-write that is process-context, not code.**
+   - `test_metal` + `test_kernels`: ALL checks passed on the coherent
+     pos-block tree (the 3 failing checks of 12-07 were a mixed
+     kernel/test state, resolved by making kernels + test bindings +
+     queue pushes agree).
+   - `amg fwdcmp`/chat still produce zeros/deterministic garbage.
+     Every static cause has been A/B-exonerated (details in
+     project-plan.md §14, "P3.2 item 8 ICB debugging arc"): ICB path
+     (fails identically with AMG_CLASSIC_QUEUE=1), MTL4 pipeline
+     creation (fails identically with AMG_CLASSIC_PIPELINE=1 +
+     AMG_CLASSIC_QUEUE=1; MTL4 only explains the separate SEGV with ICB
+     + classic pipelines), toolchain compile flags, arena regions,
+     residency sets, arg bytes, offsets, kernel sources. The failure
+     reproduces on ONE 3-buffer rmsnorm dispatch (bisect with the
+     `AMG_DISPATCH_FROM`/`AMG_DISPATCH_TO` hook in `kernel_run_batch`)
+     while the byte-identical dispatch passes in `test_metal`'s arena
+     replica. Remaining differences are process context, ranked:
+     (1) init order — the app calls `metallib_load` THEN `arena_create`,
+     the passing probe does the reverse; (2) 12.2 GiB arena vs the
+     probe's 3.6 GiB; (3) all 27 pipelines built in one process.
+     Next move: init-order probe, then size/order bisection.
+   - After the zero-write flips, continue with the original gate list:
+     1. `amg fwdcmp` 4B, then 30B (per-layer ≤1e-4, both paths).
+     2. Goldens: 4B 5/5, 30B 4/5 + documented tie.
+     3. A/B bench ICB vs classic (`AMG_CLASSIC_QUEUE=1`) on 4B + 30B;
         expect ~150 tok/s on 4B (seen: 150.5 vs 106) and the 30B to
         close most of the 2.3 ms gap toward 131.8.
-     5. Commit everything (metal.hpp/.mm, forward.hpp/.cpp,
+     4. Commit everything (metal.hpp/.mm, forward.hpp/.cpp,
         amg_ops.metal, tests) with this recipe in the commit message.
    - Note: `tests/test_kernels.cpp` now has PHASE/run flush diagnostics
      (added to trace the stall); keep or trim as preferred.

@@ -237,3 +237,74 @@ Inkling-2-Mini: ~20GB weights; global-KV ≈ 32KB/token (8 global layer-applicat
 - `maxBufferLength`: **80.6 GiB** — a *single* shared-storage MTLBuffer arena suffices for every v1 model config (even 30B-A3B Q8_0 + 128k fp16 KV + draft ≈ 50GB). The multi-buffer-arena P1 risk is retired.
 - GPU family: M4 Max reports **Apple9** — family 9 covers both M3- and M4-generation GPUs; Apple11 is the M5-class family. Feature gates must use family values, not chip-name assumptions.
 
+
+### P3.2 item 8 ICB debugging arc (2026-12-08, machine rebooted mid-arc)
+
+Item 8 (ICB pre-encoding) is implemented but **blocked at gating by a
+zero-write regression in the full-model decode queue**. Arc of the day:
+
+- Green baseline 8180250 re-verified after the reboot: build, test_metal,
+  test_kernels, chat ("Hello! 😊", ~99 tok/s), fwdcmp-full 30B all layers
+  match CPU. The regression lives in HEAD 3c837f4 + the uncommitted
+  pos-block edits, not in any earlier commit.
+- Symptom: every decode step's final rmsnorm reads zeros (`f norm=0`) on
+  both the ICB path and the classic-queue path; the CPU prefill pass is
+  correct; the queue dump shows correct kernels, buffers, offsets, args,
+  grids (P 0..469 verified by hand, incl. final gemv rows=151936).
+- Exonerated in isolation, in tests (test_metal/test_kernels all green):
+  3 GiB arena offsets on ICB and classic paths; multi-arg pool slots;
+  two-command ordering; constant-arg frozen / device-ptr live patching;
+  residency sets (pipelines + pool + all arena buffers);
+  AMG_CLASSIC_PIPELINE A/B (classic pipeline creation); exact-d0 arena
+  replica (3.6 GiB buffer, model offsets, grid 128 — worst err 0.0 both
+  paths); the three reworked kernels vs CPU mirror at real signatures.
+- Reverted to green kernel signatures (kv_write/qknorm_rope/flash with
+  inline pos args + notes) and the green batch-gemm name — behavior
+  unchanged (still garbage). CMAKE_BUILD_TYPE Release vs RelWithDebInfo:
+  no effect. Pure 3c837f4 HEAD: often SIGSEGV (rc 139) in classic chat;
+  the A/B-edited tree runs to completion but prints garbage tokens.
+- Remaining unexplained delta vs green is therefore limited to the ICB
+  plumbing in forward_once (encode/patch region) plus metal.mm's MTL4
+  pipeline path + status checks — all reviewed, none found guilty.
+- Working hypothesis for next session: the zero-writes are an interaction
+  the standalone probes don't reproduce — most likely candidate is the
+  huge arena region-set (green control exercises the same one and
+  passes) vs the ICB/pos-block buffer addition changing the residency
+  or binding order; OR the segfault-vs-garbage split is the clue: the
+  committed misbindings crash, the corrected bindings pass through a
+  silent lossy path. Candidate probe: capture an `amg fwdcmp` layer-0
+  GPU trace (xcode metal capture) or add per-dispatch status/gpu-time
+  logging to localize the first dispatch that stops writing.
+- Next-session leads resolved (2026-12-08, same arc):
+  - Toolchain flags: EXONERATED — metallib build.make rules (metal -Wall,
+    metallib link) byte-identical to green after path normalization;
+    CMakeLists.txt and scripts/embed_metallib.cmake identical too.
+  - arena_set_regions: EXONERATED — regions are dump-only metadata
+    (stored, never consumed by dispatch paths); kArenaBufferId
+    registration identical to green; kernel_run_1d byte-identical to
+    green, kernel_run_batch differs only by the MTLCommandBufferStatus
+    check.
+  - ICB path: EXONERATED for the zero-write — AMG_CLASSIC_QUEUE=1 shows
+    the identical zero-write on the same dispatch.
+  - MTL4 pipeline creation: EXONERATED for the zero-write —
+    AMG_CLASSIC_PIPELINE=1 + AMG_CLASSIC_QUEUE=1 runs (no crash, real
+    GPU time 0.373 ms) and the output is still zeros. MTL4 only
+    explains the unrelated SEGV (crash with ICB + classic pipelines).
+- Localized: the zero-write reproduces on a SINGLE 3-buffer rmsnorm
+  dispatch (AMG_DISPATCH_FROM/TO hook, added to kernel_run_batch) with
+  args verified byte-correct in the ICB pool dump, grid=128/group=128,
+  arena-scale offsets — the byte-identical dispatch passes in
+  test_metal's arena replica (3.6 GiB offsets, kernel_run_batch, same
+  metallib, MTL4 pipelines). Failing surface is therefore process
+  context, not queue construction: candidates ranked (1) fwdcmp's
+  create-order (metallib_load THEN arena_create; test_metal does the
+  reverse), (2) 12.2 GiB arena vs the probe's 3.6 GiB, (3) pipeline
+  map built for all 27 kernels in one process. Next move: mirror
+  test_metal's exact init order in a new probe, then size/order
+  bisection between the two.
+- Tree state: kernels and queue pushes restored to the coherent
+  pos-block form (test_kernels + test_metal all green, chat still
+  deterministic garbage); metal.mm has AMG_CLASSIC_PIPELINE hook +
+  status checks; test_metal has the passing arena-replica probe
+  (TODO.md and summary.md were NOT modified by the arc — item 8 still
+  reads "implemented, in gating" from before, which remains accurate).

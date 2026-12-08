@@ -224,7 +224,13 @@ bool MetalContext::kernel_load(const char *name, std::string *error) {
      * The MTL4-created pipeline still conforms to MTLComputePipelineState,
      * so the classic dispatch path uses it unchanged. */
     id<MTLComputePipelineState> ps = nil;
-    if (@available(macOS 26.0, *)) {
+    /* A/B: AMG_CLASSIC_PIPELINE=1 forces the classic pipeline creation
+     * path (diagnostic for the zero-write regression). */
+    static const bool classic_pipeline = [] {
+      const char *e = getenv("AMG_CLASSIC_PIPELINE");
+      return e && e[0] == '1';
+    }();
+    if (@available(macOS 26.0, *) && !classic_pipeline) {
       MTL4LibraryFunctionDescriptor *fdesc =
           [[MTL4LibraryFunctionDescriptor alloc] init];
       fdesc.name = [NSString stringWithUTF8String:name];
@@ -340,6 +346,17 @@ bool MetalContext::kernel_run_1d(const char *name,
 
 bool MetalContext::kernel_run_batch(const std::vector<KernelDispatch> &dispatches,
                                     std::string *error, double *gpu_seconds) {
+  /* Diagnostic range hook (P3.2 item 8): AMG_DISPATCH_FROM/TO restricts
+   * the encode loop to dispatches [from, to) so the failing step can be
+   * isolated by bisection. */
+  static const long dispatch_from = [] {
+    const char *e = getenv("AMG_DISPATCH_FROM");
+    return e ? strtol(e, nullptr, 10) : -1;
+  }();
+  static const long dispatch_to = [] {
+    const char *e = getenv("AMG_DISPATCH_TO");
+    return e ? strtol(e, nullptr, 10) : LONG_MAX;
+  }();
   @autoreleasepool {
     id<MTLCommandBuffer> cb = [impl_->queue commandBuffer];
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
@@ -348,7 +365,9 @@ bool MetalContext::kernel_run_batch(const std::vector<KernelDispatch> &dispatche
       if (error) *error = msg;
       return false;
     };
-    for (const auto &d : dispatches) {
+    for (size_t di = 0; di < dispatches.size(); ++di) {
+      if (long(di) < dispatch_from || long(di) >= dispatch_to) continue;
+      const auto &d = dispatches[di];
       auto it = impl_->pipelines.find(d.name);
       if (it == impl_->pipelines.end()) {
         return bail("kernel '" + d.name + "' not loaded");
@@ -373,6 +392,15 @@ bool MetalContext::kernel_run_batch(const std::vector<KernelDispatch> &dispatche
     [enc endEncoding];
     [cb commit];
     [cb waitUntilCompleted];
+    if (cb.status != MTLCommandBufferStatusCompleted) {
+      if (error) {
+        *error = "kernel_run_batch: status ";
+        *error += std::to_string(int(cb.status));
+        NSString *d = cb.error.localizedDescription;
+        if (d) *error += d.UTF8String;
+      }
+      return false;
+    }
     if (gpu_seconds) {
       *gpu_seconds = [cb GPUEndTime] - [cb GPUStartTime];
     }

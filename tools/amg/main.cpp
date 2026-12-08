@@ -1016,6 +1016,14 @@ static int cmd_fwdcmp_full(const char *path, const char *ptext) {
   for (const auto &r : plan.regions) regs.push_back({r.name, r.offset, r.bytes});
   ctx.arena_set_regions(std::move(regs));
   uint8_t *arena = static_cast<uint8_t *>(ctx.arena_ptr());
+  {
+    std::string err2;
+    uint8_t *via = static_cast<uint8_t *>(ctx.buffer_contents(
+        ctx.arena_buffer_id()));
+    std::printf(" arena-probe: ptr=%p via-binding=%p\n",
+                (void *)arena, (void *)via);
+    (void)err2;
+  }
   if (g.repack(arena + plan.regions[0].offset, &err) == 0) {
     std::fprintf(stderr, "amg fwdcmp: repack failed\n");
     return 1;
@@ -1076,6 +1084,18 @@ static int cmd_fwdcmp_full(const char *path, const char *ptext) {
   int first_bad = -1;
   for (size_t l = 0; l < snap_cpu.size(); ++l) {
     double worst = 0.0;
+    if (l == 0) {
+      std::printf(" snap0(cpu): %g %g %g %g | (gpu): %g %g %g %g sizes %zu/%zu\n",
+                  snap_cpu[0].size() ? snap_cpu[0][0] : 0.f,
+                  snap_cpu[0].size() > 1 ? snap_cpu[0][1] : 0.f,
+                  snap_cpu[0].size() > 2 ? snap_cpu[0][2] : 0.f,
+                  snap_cpu[0].size() > 3 ? snap_cpu[0][3] : 0.f,
+                  snap_gpu[0].size() ? snap_gpu[0][0] : 0.f,
+                  snap_gpu[0].size() > 1 ? snap_gpu[0][1] : 0.f,
+                  snap_gpu[0].size() > 2 ? snap_gpu[0][2] : 0.f,
+                  snap_gpu[0].size() > 3 ? snap_gpu[0][3] : 0.f,
+                  snap_cpu[0].size(), snap_gpu[0].size());
+    }
     for (size_t i = 0; i < snap_cpu[l].size(); ++i) {
       const double denom = std::max(1.0, std::fabs(double(snap_cpu[l][i])));
       const double e = std::fabs(double(snap_cpu[l][i]) - double(snap_gpu[l][i])) / denom;
