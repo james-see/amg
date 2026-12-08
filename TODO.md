@@ -32,13 +32,22 @@ Landed (all correctness-gated: ctest, fwdcmp both models, goldens):
 
 Remaining levers for the last 2.3 ms (in expected-value order):
 
-8. **ICB pre-encoding** — ~500 dispatches/step × ~2 µs of
-   launch/completion overhead ≈ 1 ms/token. Encode the queue once into
-   indirect command buffers; position scalars move into a small constants
-   buffer patched per token. This is the plan's original endgame (the
-   ForwardQueue is documented as "the stepping stone to P4's fully
-   pre-encoded ICB"). Medium effort, biggest single win left.
-   **Status: implemented, in gating.** Platform recipe (macOS 26 / AGX
+8. **ICB pre-encoding — VERDICT (2026-12-08 A/B, quiet machine): wash
+   on 4B (89-91 vs 87-90 tok/s), 1.7x REGRESSION on 30B (49 vs 84-88
+   tok/s; GPU 19-20 vs 12.5 ms/token at >97% GPU busy). The
+   "~500 × 2 µs launch overhead" hypothesis is falsified — the ICB
+   path costs MORE GPU+wall time than per-token re-encode. First
+   suspects: (a) `[cmd setBarrier]` on every command after the first
+   serializes what the classic path pipelines; (b) residency-set
+   pinning of the 3 GiB arena (requestResidency per frame); (c) ICB
+   command overhead itself on the 30B dispatch count. Next probe if
+   revisited: relax barriers to only true data dependencies
+   (kv_write -> flash and the layer boundaries), keep everything else
+   concurrent. Until then `AMG_CLASSIC_QUEUE=1` behaviour is the
+   performance default; consider flipping the default instead of
+   carrying the env flag.
+   **Status: implemented + A/B'd (2026-12-08); perf verdict above.
+   Kept behind `AMG_CLASSIC_QUEUE=1` for A/B.** Platform recipe (macOS 26 / AGX
    G16X, all three parts required):
    (a) pipelines via `[device newCompilerWithDescriptor:]` with
    `supportIndirectCommandBuffers` enabled — classic
