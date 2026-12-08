@@ -186,10 +186,6 @@ bool forward_once(const ModelGraph &g, const ModelHyperparams &hp,
       const uint8_t *b = static_cast<const uint8_t *>(p);
       return std::vector<uint8_t>(b, b + n);
     };
-    /* Record which arg bytes hold pos/n_pos so later tokens patch them. */
-    auto note = [&](uint8_t kind, uint32_t arg_index) {
-      patches.push_back({uint32_t(q.size() - 1), arg_index, kind});
-    };
     /* Position state for the three position-carrying kernels travels
      * through one live device-space block, [n_pos, pos, posf], patched per
      * token. Classic ICBs freeze `constant` args at encode time, so the
