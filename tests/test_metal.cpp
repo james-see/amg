@@ -246,11 +246,38 @@ int main() {
    * Decides between a geometry/binding bug and an app-path bug. */
   {
     CHECK(ctx.kernel_load("amg_rmsnorm_multi_f32", &err));
+    /* AMG_REPLICA_ALLPS=1: pre-load every kernel the app loads, in the
+     * app's order, before the replica dispatch -- isolates pipeline-map
+     * population as the zero-write differentiator. */
+    if (getenv("AMG_REPLICA_ALLPS") && getenv("AMG_REPLICA_ALLPS")[0] == '1') {
+      static const char *kernels[] = {
+          "amg_rmsnorm_multi_f32", "amg_rope_neox_f32", "amg_attn_gqa_simple_f32", "amg_attn_flash_f32", "amg_gemv_qkv", "amg_gemv_q4_k_acc", "amg_qknorm_rope_f32", "amg_gemv_q4_k_pre", "amg_gemv_q4_k_acc_pre", "amg_gemv_qkv_pre", "amg_gemm_q4_k_m_pre", "amg_moe_gateup_q4k_pre", "amg_moe_down_q4k_pre", "amg_moe_down_q6k_pre", "amg_gemv_q6_k_pre", "amg_gemm_q6_k_m_pre",
+          "amg_add_f32",           "amg_swiglu_f32",    "amg_kv_write_f32",
+          "amg_attn_scores_f32",    "amg_attn_softmax_f32", "amg_attn_av_f32",
+          "amg_gemv_q8_0",         "amg_gemv_q4_k",     "amg_gemv_q6_k", "amg_gemv_f16",
+          "amg_gemv_f32", "amg_moe_topk_f32", "amg_moe_gateup_q4k", "amg_moe_down_q6k", "amg_moe_down_q4k", "amg_moe_combine",
+          "amg_dequant_q8_0",      "amg_dequant_q4_k",  "amg_dequant_q6_k",
+      };
+      for (const char *k : kernels) {
+        if (!ctx.kernel_load(k, &err)) {
+          std::fprintf(stderr, "test_metal: kernel_load %s: %s\n", k,
+                       err.c_str());
+          ++g_failures;
+        }
+      }
+      std::printf("pre-loaded %zu app pipelines\n", size_t(34));
+    }
     const uint32_t n = 2560, n_vec = 1;
     const float eps = 1e-6f;
-    const uint64_t off_x = 3842572288ull, off_w = 388966400ull,
-                   off_y = 3842582528ull;
-    const uint64_t bytes = off_y + n * 4 + 4096; /* arena scale (~3.6 GiB) */
+    /* AMG_REPLICA_BIG=1: byte-exact replica of fwdcmp's failing d0 --
+     * 3.2 GiB single buffer at the real 4B-plan offsets (act 3314089984,
+     * attn_norm 388966400). Decides arena geometry vs process context. */
+    const bool big = getenv("AMG_REPLICA_BIG") &&
+                     getenv("AMG_REPLICA_BIG")[0] == '1';
+    const uint64_t off_x = big ? 3314089984ull : 3842572288ull;
+    const uint64_t off_w = 388966400ull;
+    const uint64_t off_y = big ? 3314100224ull : 3842582528ull;
+    const uint64_t bytes = big ? 3397976064ull : off_y + n * 4 + 4096;
     const uint64_t ab = ctx.buffer_create(bytes, nullptr, &err);
     CHECK(ab != 0);
     std::vector<float> xv(n), wv(n), ref(n), got(n, 0);
@@ -291,7 +318,8 @@ int main() {
       if (e > aworst) aworst = e;
       if (e > 1e-4) ++abad;
     }
-    std::printf("arena replica (classic batch): worst %.3g, %llu bad\n",
+    std::printf("arena replica (%s, classic batch): worst %.3g, %llu bad\n",
+                big ? "BIG 3.2GiB" : "3.6GiB",
                 aworst, (unsigned long long)abad);
     CHECK(abad == 0);
     /* same dispatch via ICB */
@@ -310,7 +338,8 @@ int main() {
       if (e > aworst) aworst = e;
       if (e > 1e-4) ++abad;
     }
-    std::printf("arena replica (icb): worst %.3g, %llu bad\n", aworst,
+    std::printf("arena replica (%s, icb): worst %.3g, %llu bad\n",
+                big ? "BIG 3.2GiB" : "3.6GiB", aworst,
                 (unsigned long long)abad);
     CHECK(abad == 0);
     ctx.icb_release(ricb);

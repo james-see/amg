@@ -76,7 +76,11 @@ struct MetalContext::Impl {
   MetalInfo info;
   std::unordered_map<std::string, id<MTLComputePipelineState>> pipelines;
   std::unordered_map<uint64_t, id<MTLBuffer>> buffers;
-  uint64_t next_buffer_id = 1;
+  uint64_t next_buffer_id = 2; /* kArenaBufferId(1) is reserved: ids handed
+                                 out here must never collide with it
+                                 (2026-12-08: id 1 reused by pos_block and
+                                 clobbered the arena binding — the whole
+                                 zero-write arc) */
   /* P3.2 ICB table: id -> {icb, args pool, dispatch count} */
   struct IcbEntry {
     id<MTLIndirectCommandBuffer> icb = nil;
@@ -292,6 +296,10 @@ uint64_t MetalContext::buffer_create(uint64_t bytes, const void *init_data,
       std::memcpy(buf.contents, init_data, size_t(bytes));
     }
     const uint64_t id_ = impl_->next_buffer_id++;
+    if (id_ == kArenaBufferId) {
+      if (error) *error = "buffer id allocator collided with kArenaBufferId";
+      return 0;
+    }
     impl_->buffers[id_] = buf;
     return id_;
   }
@@ -357,6 +365,11 @@ bool MetalContext::kernel_run_batch(const std::vector<KernelDispatch> &dispatche
     const char *e = getenv("AMG_DISPATCH_TO");
     return e ? strtol(e, nullptr, 10) : LONG_MAX;
   }();
+  /* Diagnostic split hook (P3.2 arc): AMG_SPLIT_BATCH=1 executes each
+   * dispatch as its own command buffer -- isolates multi-dispatch
+   * encoder interaction from per-dispatch encoding. */
+  static const bool split_batch =
+      getenv("AMG_SPLIT_BATCH") && getenv("AMG_SPLIT_BATCH")[0] == '1';
   @autoreleasepool {
     id<MTLCommandBuffer> cb = [impl_->queue commandBuffer];
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
@@ -368,6 +381,24 @@ bool MetalContext::kernel_run_batch(const std::vector<KernelDispatch> &dispatche
     for (size_t di = 0; di < dispatches.size(); ++di) {
       if (long(di) < dispatch_from || long(di) >= dispatch_to) continue;
       const auto &d = dispatches[di];
+      if (di > 0 && split_batch) {
+        /* flush the buffer so the next dispatch encodes standalone */
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted) {
+          if (error) {
+            *error = "kernel_run_batch(split): status ";
+            *error += std::to_string(int(cb.status));
+            NSString *dsc = cb.error.localizedDescription;
+            if (dsc) *error += dsc.UTF8String;
+          }
+          return false;
+        }
+        if (gpu_seconds) *gpu_seconds += [cb GPUEndTime] - [cb GPUStartTime];
+        cb = [impl_->queue commandBuffer];
+        enc = [cb computeCommandEncoder];
+      }
       auto it = impl_->pipelines.find(d.name);
       if (it == impl_->pipelines.end()) {
         return bail("kernel '" + d.name + "' not loaded");
@@ -519,6 +550,14 @@ bool MetalContext::icb_encode(
         [cmd setKernelBuffer:pool offset:(NSUInteger)slot
                      atIndex:kd.buffers.size() + j];
       }
+      /* Order barrier (2026-12-08): MTLIndirectComputeCommand only offers
+       * concurrentDispatch*, which lets adjacent ICB commands overlap;
+       * layer kernels read each other's outputs (kv_write -> flash ->
+       * kv_cache), so that race flapped layer-0 attention
+       * (nondeterministic attn garbage while q/k stayed byte-stable).
+       * setBarrier forces the NEXT command to wait — insert before every
+       * dispatch except the first. */
+      if (d > 0) [cmd setBarrier];
       [cmd concurrentDispatchThreads:MTLSizeMake((NSUInteger)kd.grid, 1, 1)
                 threadsPerThreadgroup:MTLSizeMake((NSUInteger)kd.group, 1, 1)];
     }

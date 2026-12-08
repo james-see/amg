@@ -989,7 +989,24 @@ static int cmd_fwdcmp_full(const char *path, const char *ptext) {
   const uint32_t max_ctx = 256;
   amg::ModelPlan plan = amg::plan_arena(hp, g.weights_bytes(), max_ctx);
   amg::MetalContext ctx;
-  if (!ctx.create(&err) || !ctx.metallib_load(amg::embedded::metallib,
+  if (!ctx.create(&err)) {
+    std::fprintf(stderr, "amg fwdcmp: %s\n", err.c_str());
+    return 1;
+  }
+  /* Init-order A/B (process-context zero-write arc, §14): the passing
+   * test_metal probe creates the arena BEFORE loading the metallib and
+   * pipelines; this command loaded first. AMG_ARENA_FIRST=1 mirrors the
+   * probe order. */
+  static const bool arena_first = [] {
+    const char *e = getenv("AMG_ARENA_FIRST");
+    return e && e[0] == '1';
+  }();
+  if (arena_first &&
+      !ctx.arena_create(plan.total, &err)) {
+    std::fprintf(stderr, "amg fwdcmp: %s\n", err.c_str());
+    return 1;
+  }
+  if (!ctx.metallib_load(amg::embedded::metallib,
                                               amg::embedded::metallib_len, &err)) {
     std::fprintf(stderr, "amg fwdcmp: %s\n", err.c_str());
     return 1;
@@ -1008,7 +1025,7 @@ static int cmd_fwdcmp_full(const char *path, const char *ptext) {
       return 1;
     }
   }
-  if (!ctx.arena_create(plan.total, &err)) {
+  if (!arena_first && !ctx.arena_create(plan.total, &err)) {
     std::fprintf(stderr, "amg fwdcmp: %s\n", err.c_str());
     return 1;
   }
@@ -1020,9 +1037,61 @@ static int cmd_fwdcmp_full(const char *path, const char *ptext) {
     std::string err2;
     uint8_t *via = static_cast<uint8_t *>(ctx.buffer_contents(
         ctx.arena_buffer_id()));
-    std::printf(" arena-probe: ptr=%p via-binding=%p\n",
-                (void *)arena, (void *)via);
+    std::printf(" arena-probe: ptr=%p via-binding=%p total=%llu\n"
+                "  regions: W@0=%llu A@2=%llu kv@1=%llu\n",
+                (void *)arena, (void *)via,
+                (unsigned long long)plan.total,
+                (unsigned long long)plan.regions[0].offset,
+                (unsigned long long)plan.regions[2].offset,
+                (unsigned long long)plan.regions[1].offset);
     (void)err2;
+  }
+  /* Process-context probe (§14 arc): run the EXACT d0 rmsnorm dispatch
+   * right here, before repack and any forward work. If it writes, the
+   * zero-write appears only after later app steps -- bisect forward;
+   * if it zeroes, the divergence is in init steps before this point. */
+  if (getenv("AMG_EARLY_BATCH")) {
+    amg::KernelDispatch d;
+    d.name = "amg_rmsnorm_multi_f32";
+    d.buffers = {ctx.arena_buffer_id(), ctx.arena_buffer_id(),
+                 ctx.arena_buffer_id()};
+    /* L.x = act slot 0, L.h = act slot 1 (hidden=2560 floats): the
+     * exact offsets the real d0 push binds. Fill x + predict h
+     * CPU-side so a zero-write is distinguishable from rmsnorm(0). */
+    std::vector<float> xin(2560);
+    for (uint32_t i = 0; i < 2560; ++i)
+      xin[i] = -0.5f + float(i % 13) / 13.0f;
+    std::memcpy(arena + plan.regions[2].offset, xin.data(), 2560 * 4);
+    double ss = 0.0;
+    for (uint32_t i = 0; i < 2560; ++i) ss += double(xin[i]) * double(xin[i]);
+    const float inv = float(1.0 / std::sqrt(ss / 2560.0 + 1e-6));
+    /* w read from arena at attn_norm offset (repacked by now? no --
+     * this runs BEFORE repack, so fill w too) */
+    std::vector<float> wv(2560);
+    for (uint32_t i = 0; i < 2560; ++i)
+      wv[i] = 0.5f + float(i % 7) / 7.0f;
+    std::memcpy(arena + 388966400ull, wv.data(), 2560 * 4);
+    d.offsets = {plan.regions[2].offset,
+                 388966400ull,
+                 plan.regions[2].offset + 10240};
+    d.args = {{0x00, 0x0a, 0x00, 0x00}, {0x01, 0x00, 0x00, 0x00},
+              {0xbd, 0x37, 0x86, 0x35}, {0x00, 0x0a, 0x00, 0x00}};
+    d.grid = 128;
+    d.group = 128;
+    double g0 = 0.0;
+    if (!ctx.kernel_run_batch({d}, &err, &g0)) {
+      std::fprintf(stderr, "amg early-batch: %s\n", err.c_str());
+      return 1;
+    }
+    const float *h = reinterpret_cast<const float *>(
+        arena + plan.regions[2].offset + 10240);
+    const float expect0 = xin[0] * inv * wv[0];
+    const float expect1 = xin[1] * inv * wv[1];
+    std::fprintf(stderr,
+                 "amg early-batch: ran, gpu=%.3fms  h[0..3]=%g %g %g %g "
+                 "(expect[0..1]=%g %g)\n",
+                 g0 * 1e3, double(h[0]), double(h[1]), double(h[2]),
+                 double(h[3]), double(expect0), double(expect1));
   }
   if (g.repack(arena + plan.regions[0].offset, &err) == 0) {
     std::fprintf(stderr, "amg fwdcmp: repack failed\n");
@@ -1032,6 +1101,49 @@ static int cmd_fwdcmp_full(const char *path, const char *ptext) {
   if (!L.build(hp, plan, max_ctx)) {
     std::fprintf(stderr, "amg fwdcmp: layout failed\n");
     return 1;
+  }
+  if (getenv("AMG_EARLY_BATCH2")) {
+    /* post-repack variant: same fill+dispatch after g.repack ran. If
+     * this zeroes while the pre-repack probe wrote, repack is the
+     * poisoning step. */
+    amg::KernelDispatch d;
+    d.name = "amg_rmsnorm_multi_f32";
+    d.buffers = {ctx.arena_buffer_id(), ctx.arena_buffer_id(),
+                 ctx.arena_buffer_id()};
+    std::vector<float> xin(2560);
+    for (uint32_t i = 0; i < 2560; ++i)
+      xin[i] = -0.5f + float(i % 13) / 13.0f;
+    std::memcpy(arena + plan.regions[2].offset, xin.data(), 2560 * 4);
+    double ss = 0.0;
+    for (uint32_t i = 0; i < 2560; ++i) ss += double(xin[i]) * double(xin[i]);
+    const float inv = float(1.0 / std::sqrt(ss / 2560.0 + 1e-6));
+    std::vector<float> wv(2560);
+    for (uint32_t i = 0; i < 2560; ++i)
+      wv[i] = 0.5f + float(i % 7) / 7.0f;
+    std::memcpy(arena + 388966400ull, wv.data(), 2560 * 4);
+    d.offsets = {plan.regions[2].offset,
+                 388966400ull,
+                 plan.regions[2].offset + 10240};
+    d.args = {{0x00, 0x0a, 0x00, 0x00}, {0x01, 0x00, 0x00, 0x00},
+              {0xbd, 0x37, 0x86, 0x35}, {0x00, 0x0a, 0x00, 0x00}};
+    d.grid = 128;
+    d.group = 128;
+    double g1 = 0.0;
+    if (!ctx.kernel_run_batch({d}, &err, &g1)) {
+      std::fprintf(stderr, "amg early-batch2: %s\n", err.c_str());
+      return 1;
+    }
+    const float *h2 = reinterpret_cast<const float *>(
+        arena + plan.regions[2].offset + 10240);
+    /* w was rewritten by repack after our memcpy; derive expected from
+     * what the kernel actually read */
+    const float *wread = reinterpret_cast<const float *>(
+        arena + 388966400ull);
+    const float e20 = xin[0] * inv * wread[0];
+    std::fprintf(stderr,
+                 "amg early-batch2(post-repack): gpu=%.3fms h[0]=%g "
+                 "(expect %g, w0=%g)\n",
+                 g1 * 1e3, double(h2[0]), double(e20), double(wread[0]));
   }
 
   const std::string text =
@@ -1048,6 +1160,42 @@ static int cmd_fwdcmp_full(const char *path, const char *ptext) {
       std::fprintf(stderr, "amg fwdcmp: cpu: %s\n", err.c_str());
       return 1;
     }
+  }
+  if (getenv("AMG_EARLY_BATCH3")) {
+    /* post-CPU-mirror probe: same dispatch after forward_cpu ran.
+     * Bisects CPU-mirror as the poisoning step. */
+    amg::KernelDispatch d;
+    d.name = "amg_rmsnorm_multi_f32";
+    d.buffers = {ctx.arena_buffer_id(), ctx.arena_buffer_id(),
+                 ctx.arena_buffer_id()};
+    std::vector<float> xin(2560);
+    for (uint32_t i = 0; i < 2560; ++i)
+      xin[i] = -0.5f + float(i % 13) / 13.0f;
+    std::memcpy(arena + plan.regions[2].offset, xin.data(), 2560 * 4);
+    double ss = 0.0;
+    for (uint32_t i = 0; i < 2560; ++i) ss += double(xin[i]) * double(xin[i]);
+    const float inv = float(1.0 / std::sqrt(ss / 2560.0 + 1e-6));
+    d.offsets = {plan.regions[2].offset,
+                 388966400ull,
+                 plan.regions[2].offset + 10240};
+    d.args = {{0x00, 0x0a, 0x00, 0x00}, {0x01, 0x00, 0x00, 0x00},
+              {0xbd, 0x37, 0x86, 0x35}, {0x00, 0x0a, 0x00, 0x00}};
+    d.grid = 128;
+    d.group = 128;
+    double g2 = 0.0;
+    if (!ctx.kernel_run_batch({d}, &err, &g2)) {
+      std::fprintf(stderr, "amg early-batch3: %s\n", err.c_str());
+      return 1;
+    }
+    const float *h3 = reinterpret_cast<const float *>(
+        arena + plan.regions[2].offset + 10240);
+    const float *wread3 = reinterpret_cast<const float *>(
+        arena + 388966400ull);
+    const float e30 = xin[0] * inv * wread3[0];
+    std::fprintf(stderr,
+                 "amg early-batch3(post-cpu): gpu=%.3fms h[0]=%g "
+                 "(expect %g, w0=%g)\n",
+                 g2 * 1e3, double(h3[0]), double(e30), double(wread3[0]));
   }
   const uint32_t vocab = hp.vocab_size;
   std::vector<float> cpu_logits(

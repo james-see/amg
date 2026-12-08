@@ -471,12 +471,13 @@ bool forward_once(const ModelGraph &g, const ModelHyperparams &hp,
                      lgpu2 * 1e3);
       }
       if (debug_dump() && l == 0) {
-        std::fprintf(stderr, " FLUSH0 d0=%s bufs=%zu offs=%llu,%llu,%llu args%d\n",
+        std::fprintf(stderr, " FLUSH0 d0=%s bufs=%zu offs=%llu,%llu,%llu args%d grid=%llu grp=%u\n",
                      q[0].name.c_str(), q[0].buffers.size(),
                      (unsigned long long)q[0].offsets[0],
                      (unsigned long long)q[0].offsets[1],
                      (unsigned long long)q[0].offsets[2],
-                     int(q[0].args.size()));
+                     int(q[0].args.size()),
+                     (unsigned long long)q[0].grid, q[0].group);
         for (auto &a : q[0].args) {
           std::fprintf(stderr, "   arg:");
           for (uint8_t b : a) std::fprintf(stderr, " %02x", b);
