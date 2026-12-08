@@ -252,6 +252,14 @@ int main() {
   /* replica probe: model-geometry d0 -- one arena-scale buffer, exact
    * model offsets, rmsnorm_multi grid128/group128, via kernel_run_batch.
    * Decides between a geometry/binding bug and an app-path bug. */
+  constexpr uint64_t kMinReplicaBytes =
+      3842582528ull + 2560ull * 4 + 4096; /* small-variant buffer total */
+  if (ctx.info().max_buffer_length < kMinReplicaBytes) {
+    /* CI runners cap buffer length below this; skip, don't fail/segv. */
+    std::printf("arena replica: SKIPPED (max_buffer_length %.2f GiB < %.2f)\n",
+                double(ctx.info().max_buffer_length) / (1024.0 * 1024.0 * 1024.0),
+                double(kMinReplicaBytes) / (1024.0 * 1024.0 * 1024.0));
+  } else
   {
     CHECK(ctx.kernel_load("amg_rmsnorm_multi_f32", &err));
     /* AMG_REPLICA_ALLPS=1: pre-load every kernel the app loads, in the
