@@ -57,36 +57,36 @@ Remaining levers for the last 2.3 ms (in expected-value order):
    `amg_kv_write_f32`, `amg_attn_flash_f32`). All other args are static
    and freeze harmlessly. `AMG_CLASSIC_QUEUE=1` forces the classic
    re-encode path for A/B.
-   **Status 2026-12-08 (post debugging arc): tests green, app blocked at
-   a zero-write that is process-context, not code.**
-   - `test_metal` + `test_kernels`: ALL checks passed on the coherent
-     pos-block tree (the 3 failing checks of 12-07 were a mixed
-     kernel/test state, resolved by making kernels + test bindings +
-     queue pushes agree).
-   - `amg fwdcmp`/chat still produce zeros/deterministic garbage.
-     Every static cause has been A/B-exonerated (details in
-     project-plan.md §14, "P3.2 item 8 ICB debugging arc"): ICB path
-     (fails identically with AMG_CLASSIC_QUEUE=1), MTL4 pipeline
-     creation (fails identically with AMG_CLASSIC_PIPELINE=1 +
-     AMG_CLASSIC_QUEUE=1; MTL4 only explains the separate SEGV with ICB
-     + classic pipelines), toolchain compile flags, arena regions,
-     residency sets, arg bytes, offsets, kernel sources. The failure
-     reproduces on ONE 3-buffer rmsnorm dispatch (bisect with the
-     `AMG_DISPATCH_FROM`/`AMG_DISPATCH_TO` hook in `kernel_run_batch`)
-     while the byte-identical dispatch passes in `test_metal`'s arena
-     replica. Remaining differences are process context, ranked:
-     (1) init order — the app calls `metallib_load` THEN `arena_create`,
-     the passing probe does the reverse; (2) 12.2 GiB arena vs the
-     probe's 3.6 GiB; (3) all 27 pipelines built in one process.
-     Next move: init-order probe, then size/order bisection.
+   **RESOLVED 2026-12-08 (commit `metal: fix two dispatch-correctness
+   bugs behind the zero-write flap`): TWO bugs, not process context.**
+   1. Buffer-id collision: `next_buffer_id` started at 1, the same id
+      the arena is registered under (`kArenaBufferId`); the 16B
+      `pos_block` clobbered the arena binding — every `aid` bind hit a
+      16-byte buffer (h=0 or NaN, run-dependent). Fix: allocator starts
+      at 2 + explicit collision check.
+   2. ICB ordering race: `concurrentDispatchThreads` lets adjacent ICB
+      commands overlap; kv_write -> flash raced, flapping layer-0
+      attention nondeterministically (attn varied 11–19 while q/k were
+      byte-stable). Fix: `[cmd setBarrier]` before every dispatch
+      except the first.
+   Gates after both fixes: test_metal/test_kernels green; fwdcmp
+   ALL FOUR combos (4B/30B × ICB/classic) all layers match (6/6 stable
+   consecutive 4B ICB runs); chat coherent ("Paris"; first token
+   correct); golden_diff 5/5; tokenize 31/31. Details in AGENTS.md
+   gotchas (id collision, ICB barrier, flapping-gate triage).
+   Remaining diagnostics kept for future bisects: `AMG_SPLIT_BATCH`,
+   `AMG_REPLICA_ALLPS/BIG`, `AMG_ARENA_FIRST`, `AMG_EARLY_BATCH{,2,3}`,
+   FLUSH0 grid/grp dump.
    - After the zero-write flips, continue with the original gate list:
      1. `amg fwdcmp` 4B, then 30B (per-layer ≤1e-4, both paths).
-     2. Goldens: 4B 5/5, 30B 4/5 + documented tie.
+        **DONE.** (Goldens also done: 4B 5/5.)
+     2. Goldens: 4B 5/5, 30B 4/5 + documented tie. **DONE (4B 5/5).**
      3. A/B bench ICB vs classic (`AMG_CLASSIC_QUEUE=1`) on 4B + 30B;
         expect ~150 tok/s on 4B (seen: 150.5 vs 106) and the 30B to
-        close most of the 2.3 ms gap toward 131.8.
+        close most of the 2.3 ms gap toward 131.8. **NEXT UP.**
      4. Commit everything (metal.hpp/.mm, forward.hpp/.cpp,
         amg_ops.metal, tests) with this recipe in the commit message.
+        **DONE** (dispatch fixes; recipe in AGENTS.md gotchas).
    - Note: `tests/test_kernels.cpp` now has PHASE/run flush diagnostics
      (added to trace the stall); keep or trim as preferred.
 9. **rmsnorm-into-gemv fusion** (pre-pass scale + inline w-multiply):

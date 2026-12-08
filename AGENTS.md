@@ -121,6 +121,25 @@ Notes:
   (wrong build dir, dead code path, or the flag read before the value
   it gates was set -- check `FLUSH0`/`SNAPFLUSH` log lines to confirm
   the hook is even on the executed path).
+- Reserved buffer ids are allocator territory: `next_buffer_id` starts
+  at 2 because id 1 is `kArenaBufferId` (arena). The 2026-12-08
+  zero-write arc was `buffer_create(16)` for pos_block handing out
+  id 1 and CLOBBERING the arena binding — every `aid` bind then hit a
+  16-byte buffer (h=0 or NaN, run-dependent). Any new runtime id space
+  (buffers, ICBs, pipelines) must never overlap a reserved constant;
+  assert the collision in the allocator.
+- `MTLIndirectComputeCommand` only offers `concurrentDispatch*`: adjacent
+  ICB commands may overlap unless you call `[cmd setBarrier]` on the
+  next command. Layer kernels that read the previous kernel's output
+  (kv_write -> flash) silently race without it: nondeterministic
+  garbage in exactly one stage while everything upstream stays
+  byte-identical. The classic single-encoder path serializes for free;
+  any new ICB-based path needs the barriers.
+- A "flapping" gate (passes once, fails 10×) is not noise to rerun
+  against — it is the signature of a data race or a driver-side reuse
+  bug. Freeze the symptom first (N consecutive runs, note which stage
+  varies vs which is byte-stable) before touching code; the varying
+  stage names the racing consumer.
 
 ## Commit hygiene
 
