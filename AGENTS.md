@@ -86,6 +86,7 @@ Notes:
 | `AMG_GEMM_AS_GEMV` | force gemm→gemv swap for A/B |
 | `AMG_BENCH_GEMM` / `AMG_BENCH_MOE` | 48-deep micro-bench canaries |
 | `AMG_ICB_TWO=1` | 2-command ordering probe in test_metal |
+| `AMG_CLASSIC_PIPELINE=1` | force classic pipeline creation (A/B vs the MTL4-compiler path) |
 
 ## Known gotchas
 

@@ -45,7 +45,10 @@ Remaining levers for the last 2.3 ms (in expected-value order):
    `newComputePipelineStateWithFunction:` pipelines crash classic ICBs;
    (b) every bound buffer **and the args pool** in an `MTLResidencySet`
    (`[cb useResidencySet:]`) — otherwise commands complete with zero
-   writes;
+   writes (Icb-only: required for ICB execution on this driver; the
+   2026-12-08 arc additionally found a zero-write on the classic batch
+   path with no residency set involved, so (b) is not the whole
+   zero-write story — see project-plan.md §14);
    (c) **classic ICBs copy `constant`-address-space args at encode time
    (frozen)** — per-token position state must travel through a live
    device-space block: a 16B arena buffer `[n_pos, pos, posf]` patched

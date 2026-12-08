@@ -306,5 +306,6 @@ zero-write regression in the full-model decode queue**. Arc of the day:
   pos-block form (test_kernels + test_metal all green, chat still
   deterministic garbage); metal.mm has AMG_CLASSIC_PIPELINE hook +
   status checks; test_metal has the passing arena-replica probe
-  (TODO.md and summary.md were NOT modified by the arc — item 8 still
-  reads "implemented, in gating" from before, which remains accurate).
+  (TODO.md item 8 and summary.md were updated with the 2026-12-08
+  status in the same commit as this arc — item 8 reads "tests green,
+  app blocked at a zero-write that is process-context, not code").
