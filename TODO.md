@@ -88,7 +88,18 @@ Remaining levers for the last 2.3 ms (in expected-value order):
      2. Goldens: 4B 5/5, 30B 4/5 + documented tie. **DONE (4B 5/5).**
      3. A/B bench ICB vs classic (`AMG_CLASSIC_QUEUE=1`) on 4B + 30B;
         expect ~150 tok/s on 4B (seen: 150.5 vs 106) and the 30B to
-        close most of the 2.3 ms gap toward 131.8. **NEXT UP.**
+        close most of the 2.3 ms gap toward 131.8. **NEXT UP** —
+        blocked on machine noise 2026-12-08 16:52–: load ~60–80 with
+        76% idle CPU (no user CPU hog; fork storm from sync daemons).
+        Under that load 4B decode flapped 24.2→4.6→11.6→12.8 tok/s,
+        GPU-time/token itself 20→41 ms (5× spread overruns any A/B
+        delta). Postponed until load < 5. Post-CI-fix extra gates
+        (qualifier change): fwdcmp 4B ICB+classic all layers match;
+        30B all layers match; test_metal/test_kernels green; CI green
+        first time since Dec 5 (`ac7508e`). CI lessons in AGENTS.md
+        "Commit hygiene": runner = Paravirtual pre-Apple9, no
+        MTLResidencySet, small max_buffer_length — capability-gate
+        probes, mark SKIPPED.
      4. Commit everything (metal.hpp/.mm, forward.hpp/.cpp,
         amg_ops.metal, tests) with this recipe in the commit message.
         **DONE** (dispatch fixes; recipe in AGENTS.md gotchas).
