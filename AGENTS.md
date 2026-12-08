@@ -144,5 +144,17 @@ Notes:
 ## Commit hygiene
 
 - Push via ssh-over-443: `ssh://git@ssh.github.com:443/james-see/amg.git`.
+- CI (macos-latest runner) environment differs from local in three
+  ways that broke the build/tests until 2026-12-08 (`ac7508e` green):
+  1. Older Xcode: unqualified pointer-to-local casts in .metal are
+     hard errors - ALWAYS write `reinterpret_cast<const thread T *>(&local)`.
+  2. Device is "Apple Paravirtual (pre-Apple9)": no MTLResidencySet
+     (icb_encode can't work) and max_buffer_length ~a few GiB.
+     Gate residency/ICB/giant-buffer probes on `MetalInfo
+     .residency_sets_supported` / `max_buffer_length`; skip with a
+     printed SKIPPED line, never fail.
+  3. A new gate must consider CI *before* push: CI has run these tests
+     only since the Dec 5 build fix; every capability assumption baked
+     into a test will meet the Paravirtual device first there.
 - CI green on GitHub Actions; keep the gate scripts (`golden_diff.py`,
   `tokenize_diff.py`) runnable there minus the model blobs (local-only).
