@@ -77,6 +77,11 @@ Remaining levers for the last 2.3 ms (in expected-value order):
    Remaining diagnostics kept for future bisects: `AMG_SPLIT_BATCH`,
    `AMG_REPLICA_ALLPS/BIG`, `AMG_ARENA_FIRST`, `AMG_EARLY_BATCH{,2,3}`,
    FLUSH0 grid/grp dump.
+   - Pre-existing (stash-baselined, NOT this arc's regressions), for the
+     next session: 30B `fwdcmp-batch` fails "missing tensor in layer 0"
+     (batch path lacks MoE tensor routing); 4B `fwdcmp-batch` NaNs
+     argmax 5/5 positions ("rel err 0, argmax MISMATCH (0 vs ...)").
+     Both fail identically pre- and post-fix.
    - After the zero-write flips, continue with the original gate list:
      1. `amg fwdcmp` 4B, then 30B (per-layer ≤1e-4, both paths).
         **DONE.** (Goldens also done: 4B 5/5.)
