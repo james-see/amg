@@ -490,9 +490,12 @@ int main() {
     const uint64_t xo = (uint64_t(1) << 31) + (1 << 20);
     const uint64_t wo = uint64_t(2) << 30;
     const uint64_t yo = uint64_t(3) << 30;
-    const uint64_t bb = ctx.buffer_create(buf_bytes, nullptr, &err);
-    CHECK(bb != 0);
-    if (bb) {
+    uint64_t bb = 0;
+    if (ctx.info().max_buffer_length < buf_bytes) {
+      /* CI runners cap buffer length below 4 GiB; skip, don't fail. */
+      std::printf("rmsnorm_multi_bigoffsets: SKIPPED (max_buffer_length %.2f GiB < 4)\n",
+                  double(ctx.info().max_buffer_length) / (1024.0 * 1024.0 * 1024.0));
+    } else if ((bb = ctx.buffer_create(buf_bytes, nullptr, &err)) != 0) {
       uint8_t *base = static_cast<uint8_t *>(ctx.buffer_contents(bb));
       std::memcpy(base + xo, x.data(), n * 4);
       std::memcpy(base + wo, w.data(), n * 4);
@@ -503,6 +506,9 @@ int main() {
       std::memcpy(got.data(), base + yo, n * 4);
       close_enough(got.data(), ref.data(), n, 1e-4, "rmsnorm_multi_bigoffsets");
       ctx.buffer_release(bb);
+    } else {
+      /* allocation failed for another reason -- still a hard failure */
+      CHECK(bb != 0);
     }
   }
 

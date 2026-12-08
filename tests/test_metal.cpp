@@ -75,6 +75,8 @@ int main() {
    * indirect-command-buffer path, executed, verified. Isolates driver-level
    * ICB support from the full-queue integration. */
   {
+    const amg::MetalInfo mi = ctx.info();
+    if (mi.residency_sets_supported) {
     CHECK(ctx.kernel_load("amg_selftest_fill", &err));
     const uint64_t N = 1ull << 20;
     uint32_t pattern = 0x5C0FFEE;
@@ -239,6 +241,12 @@ int main() {
     ctx.icb_release(icb_id);
     ctx.buffer_release(out_b);
     ctx.buffer_release(pat_b);
+    } else {
+      /* Virtualized pre-Apple9 devices (CI runners) can't create
+       * MTLResidencySet -- icb_encode requires it. Skip, don't fail. */
+      std::printf("icb probe: SKIPPED (no residency sets: %s / %s)\n",
+                  mi.device_name.c_str(), mi.gpu_family.c_str());
+    }
   }
 
   /* replica probe: model-geometry d0 -- one arena-scale buffer, exact

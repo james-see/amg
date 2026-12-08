@@ -42,6 +42,20 @@ MetalInfo info_for(id<MTLDevice> dev) {
   i.max_buffer_length = uint64_t(dev.maxBufferLength);
   i.unified_memory = dev.hasUnifiedMemory;
   i.icb_supported = [dev respondsToSelector:@selector(newIndirectCommandBufferWithDescriptor:maxCommandCount:options:)];
+  i.residency_sets_supported =
+      [dev respondsToSelector:@selector(newResidencySetWithDescriptor:error:)];
+  if (i.residency_sets_supported) {
+    /* selector presence is not enough on virtualized devices: create
+     * (and release) one to confirm the driver actually supports it. */
+    @autoreleasepool {
+      NSError *rserr = nil;
+      MTLResidencySetDescriptor *rdesc =
+          [[MTLResidencySetDescriptor alloc] init];
+      id<MTLResidencySet> rs = [dev newResidencySetWithDescriptor:rdesc
+                                                            error:&rserr];
+      i.residency_sets_supported = (rs != nil);
+    }
+  }
   /* Metal 4 entry point on the classic device: MTL4 command queues. */
   i.metal4_device = [dev respondsToSelector:@selector(newMTL4CommandQueue)];
   NSProcessInfo *pi = [NSProcessInfo processInfo];

@@ -23,6 +23,9 @@ struct MetalInfo {
   bool unified_memory = false;
   bool icb_supported = false;    /* classic MTLIndirectCommandBuffer */
   bool metal4_device = false;     /* device conforms to MTL4Device */
+  bool residency_sets_supported = false; /* MTLResidencySet creatable --
+    REQUIRED for ICB execution on AGX drivers; absent on virtualized
+    pre-Apple9 devices (CI runners). */
 };
 
 /* Probe the default GPU without keeping it alive. */
