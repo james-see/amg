@@ -163,7 +163,7 @@ kernel void amg_gemv_q8_0(const device uint8_t *w [[buffer(0)]],
             const float d = h2f(d_arr + (c & ~1u));
             const uint4 q = *reinterpret_cast<const device uint4 *>(qs + (size_t)c * 16);
             const device float4 *xw = reinterpret_cast<const device float4 *>(x + (size_t)c * 16);
-            const int8_t *qi = reinterpret_cast<const int8_t *>(&q);
+            const thread int8_t *qi = reinterpret_cast<const thread int8_t *>(&q);
             #pragma unroll
             for (uint i = 0; i < 16; ++i) {
                 acc0 += float(qi[i]) * d * xw[i / 4][i % 4];
@@ -174,7 +174,7 @@ kernel void amg_gemv_q8_0(const device uint8_t *w [[buffer(0)]],
             const float d = h2f(d_arr + (c2 & ~1u));
             const uint4 q = *reinterpret_cast<const device uint4 *>(qs + (size_t)c2 * 16);
             const device float4 *xw = reinterpret_cast<const device float4 *>(x + (size_t)c2 * 16);
-            const int8_t *qi = reinterpret_cast<const int8_t *>(&q);
+            const thread int8_t *qi = reinterpret_cast<const thread int8_t *>(&q);
             #pragma unroll
             for (uint i = 0; i < 16; ++i) {
                 acc1 += float(qi[i]) * d * xw[i / 4][i % 4];
@@ -532,7 +532,7 @@ kernel void amg_gemv_q8_0_staged(const device uint8_t *w [[buffer(0)]],
         for (uint c = c0 + lsid; c < c1; c += 32) {
             const float d = h2f(d_arr + (c & ~1u)); /* d of block c/2 */
             const uint4 q = *reinterpret_cast<const device uint4 *>(qs + (size_t)c * 16);
-            const int8_t *qi = reinterpret_cast<const int8_t *>(&q);
+            const thread int8_t *qi = reinterpret_cast<const thread int8_t *>(&q);
             const uint xb = c * 16 - tile;
             #pragma unroll
             for (uint i = 0; i < 16; ++i) acc += float(qi[i]) * d * xt[xb + i];
