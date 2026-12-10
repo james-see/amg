@@ -317,10 +317,11 @@ Method notes first (lessons):
   bench decode path prints no per-phase lines without it. The "48 flushes
   ≈ 0.94–1.0 ms" figure is **snap-mode-only** (48 forced syncs) — diagnostic
   for per-flush deltas, NOT ground truth for the real queue.
-- `AMG_DUMP_QUEUE` with `--tokens N` dumps prefill M=promptlen queues too:
-  the bench's fixed prompt is 11 tokens, so naive grep gives 11× the real
-  counts (1067 rmsnorm = 11×97). Split on `^P   0 ` (queue index reset)
-  to isolate one queue.
+- `AMG_DUMP_QUEUE` with `--tokens N` dumps every forward's queue: the
+  bench prefill is 9 sequential single-token forwards (P3.3 limit) and
+  decode runs N+1 steps (tail token incl.), so `--tokens 1` = 11 identical
+  M=1 queues (naive grep gives 11× one token's counts: 1067 rmsnorm =
+  11×97). Split on `^P   0 ` (queue index reset) to isolate one queue.
 - Reconciled exact decode queue = 626 dispatches/token; every kernel
   count derivable from the layer template (24 layers qkv-fused, 24
   fallback to 3×gemv; down split q6k/q4k across halves).
