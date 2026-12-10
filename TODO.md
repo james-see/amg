@@ -133,7 +133,10 @@ Remaining levers for the last 2.3 ms (in expected-value order):
     (AMG_DUMP_QUEUE, reconciled exactly: 97 rmsnorm + 72 gemv_q4_k_pre
     [24 fallback layers × 3 q/k/v] + 24 gemv_qkv_pre + 48×6 attention
     [qknorm_rope/kv_write/flash/o_acc/router/topk] + 48 gateup + 48
-    down [24 q6k + 24 q4k] + 48 combine + 1 lm head). Part bisection
+    down [24 q6k + 24 q4k] + 48 combine + 1 lm head). Split verified in
+    the dump itself: PART=1 queue = 338 dispatches, PART=2 = 290 (sum
+    628 = 626 + head-norm/head-gemv appearing in both).
+    Part bisection
     (AMG_BATCH_PART, median of 3, 16-token runs): attention-only
     5.15 ms/token, ffn-only 7.29 — the two sum to 12.44 vs 11.14 full,
     i.e. the parts share ~1.3 ms/token of fixed per-token cost
