@@ -122,11 +122,12 @@ Remaining levers for the last 2.3 ms (in expected-value order):
 9. **rmsnorm-into-gemv fusion** (pre-pass scale + inline w-multiply):
    97 rmsnorm dispatches/token (48 attn_norm + 48 ffn_norm + 1 out_norm,
    15.5% of 626 dispatches/token, 30B audit 2026-12-10). Each is tiny
-   (grid 128, n=2048–2560): cost is launch+latency, not bandwidth.
-   Replacing h-materializing rmsnorm with `amg_rms_inv` (writes 1 float)
-   + nw/inv arg folding in the consumer gemvs removes ~94 of the 97
-   (the 2 per-layer norms die; out_norm feeds a different consumer and
-   stays, its gemv folds anyway). Bounded by the flush-gap audit below.
+   (grid 128, n = hidden: 2048 on 30B, 2560 on 4B, 1024 on 0.6B): cost
+   is launch+latency, not bandwidth. Replacing h-materializing rmsnorm
+   with `amg_rms_inv` (writes 1 float) + nw/inv arg folding in the
+   consumer gemvs removes 96 of the 97 (all per-layer norms die;
+   out_norm feeds the head gemv — fold nw/inv there too and the last
+   one dies, 97→0). Bounded by the flush-gap audit below.
 10. **Dispatch-gap audit — DONE (2026-12-10, 30B-A3B, quiet machine,
     canary 3.36 ms)**: exact decode queue = **626 dispatches/token**
     (AMG_DUMP_QUEUE, reconciled exactly: 97 rmsnorm + 72 gemv_q4_k_pre
