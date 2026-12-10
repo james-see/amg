@@ -1,7 +1,8 @@
 # amg — state of the project (summary)
 
-*Updated 2026-12-08, after P3.2 (kernel fusion + pre-decoded scales) and the
-ICB implementation. Working notes and phase history live in
+*Updated 2026-12-10, after the dispatch-gap audit (626 dispatches/token
+reconciled; attention/MoE/fixed split; ICB regression re-confirmed).
+Working notes and phase history live in
 [`project-plan.md`](project-plan.md) (§14 is the process log); this file is
 the snapshot of what exists today.*
 
@@ -16,7 +17,7 @@ sampling live in the CLI.
 | Model | Role | amg (batch-1) | Local baselines |
 |---|---|---|---|
 | Qwen3-4B-Instruct-2507 (Q4_K_M) | dev anchor | **94–96 tok/s** plain greedy; spec decode 94.6 (K=3) | MLX 161.2 · llama.cpp 135.0 |
-| Qwen3-30B-A3B (Q4_K_M, MoE 128×top-8) | v1 target | **~100 tok/s** (P3.2 fused + pre-decoded scales; ICB pending A/B) | llama.cpp 131.8 (tg128) · 1007 pp128 |
+| Qwen3-30B-A3B (Q4_K_M, MoE 128×top-8) | v1 target | **83–92 tok/s** classic path (P3.2 fused + pre-decoded scales; ICB A/B'd: regression, opt-in) | llama.cpp 131.8 (tg128) · 1007 pp128 |
 | Qwen3-0.6B (Q4_K_M) | spec-decode draft | runs as second in-process model | — |
 
 ## What is built
@@ -117,10 +118,13 @@ self-consistent test could see.
 - 4B: 94–96 tok/s, ~10.5 ms/token, GPU ~96% busy, ~250 GB/s effective of 546
   peak. P2 exit was 161 (MLX); gap 1.7×, kernel micro-tuning at diminishing
   returns.
-- 30B-A3B: ~85 tok/s / 12.5 ms/token classic path (2026-12-08 A/B,
-  quiet machine), target 131.8 / 7.6 ms. **ICB pre-encoding verdict:
-  wash on 4B (89-91 vs 87-90), 1.7x REGRESSION on 30B (49 vs 84-88
-  tok/s; GPU 19-20 vs 12.5 ms/token despite >97% GPU busy). The
+- 30B-A3B: 83–92 tok/s / ~11.1 ms/token classic path (2026-12-10 audit,
+  quiet machine), target 131.8 / 7.6 ms. Breakdown (dispatch-gap audit,
+  project-plan §14): attention ≈ 3.9 ms, MoE FFN ≈ 6.0 ms, fixed
+  per-token overhead ≈ 1.3 ms; queue = 626 dispatches/token of which 97
+  are tiny rmsnorms. **ICB pre-encoding verdict:
+  wash on 4B (89-91 vs 87-90), 1.7–1.9× REGRESSION on 30B (49 vs 84-92
+  tok/s; re-confirmed 2026-12-10). The
   classic per-token re-encode path IS the runtime default now;
   ICB is opt-in via `AMG_ICB_QUEUE=1` until the submit/barrier
   overhead is redesigned (first suspect: setBarrier per command).**

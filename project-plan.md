@@ -309,3 +309,26 @@ zero-write regression in the full-model decode queue**. Arc of the day:
   (TODO.md item 8 and summary.md were updated with the 2026-12-08
   status in the same commit as this arc — item 8 reads "tests green,
   app blocked at a zero-write that is process-context, not code").
+
+### P3.2 dispatch-gap audit (2026-12-10, quiet machine, canary 3.36 ms)
+
+Method notes first (lessons):
+- `AMG_DEBUG_TIME` prints only in snap mode (fwdcmp debug flushes) — the
+  bench decode path prints no per-phase lines without it. The "48 flushes
+  ≈ 0.94–1.0 ms" figure is **snap-mode-only** (48 forced syncs) — diagnostic
+  for per-flush deltas, NOT ground truth for the real queue.
+- `AMG_DUMP_QUEUE` with `--tokens N` dumps prefill M=promptlen queues too:
+  the bench's fixed prompt is 11 tokens, so naive grep gives 11× the real
+  counts (1067 rmsnorm = 11×97). Split on `^P   0 ` (queue index reset)
+  to isolate one queue.
+- Reconciled exact decode queue = 626 dispatches/token; every kernel
+  count derivable from the layer template (24 layers qkv-fused, 24
+  fallback to 3×gemv; down split q6k/q4k across halves).
+Results:
+- 626/token total; rmsnorm 97 (48+48+1) = 15.5% of dispatches, all tiny
+  (grid 128). Attention GPU ≈ 3.9 ms, MoE FFN ≈ 6.0 ms, fixed per-token
+  overhead ≈ 1.3 ms (from AMG_BATCH_PART 1/2 bisection sum-vs-full).
+- ICB re-confirmed same day: classic 83-92 tok/s vs AMG_ICB_QUEUE=1
+  48.7-48.9 (1.8× regression consistent with the 2026-12-08 verdict).
+- Lever ranking for the 2.3 ms gap to 131.8: MoE FFN > norm-fusion
+  (item 9, cuts ~94 of 97 small dispatches) > further attention work.

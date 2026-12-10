@@ -120,10 +120,28 @@ Remaining levers for the last 2.3 ms (in expected-value order):
    - Note: `tests/test_kernels.cpp` now has PHASE/run flush diagnostics
      (added to trace the stall); keep or trim as preferred.
 9. **rmsnorm-into-gemv fusion** (pre-pass scale + inline w-multiply):
-   ~6 µs × 2 norms × 48 layers ≈ 0.6 ms/token.
-10. **Dispatch-gap audit**: attention runs 6 dispatches/layer for ~87 µs
-    (content ≈ 70 µs); MoE 5 for ~131 µs (content ≈ 115 µs) — the gaps
-    are ~10 µs/layer total ≈ 0.5 ms/token that fusions 8-9 mostly absorb.
+   97 rmsnorm dispatches/token (48 attn_norm + 48 ffn_norm + 1 out_norm,
+   15.5% of 626 dispatches/token, 30B audit 2026-12-10). Each is tiny
+   (grid 128, n=2048–2560): cost is launch+latency, not bandwidth.
+   Replacing h-materializing rmsnorm with `amg_rms_inv` (writes 1 float)
+   + nw/inv arg folding in the consumer gemvs cuts ~97 tiny dispatches
+   to ~3/token. Bounded by the flush-gap audit below.
+10. **Dispatch-gap audit — DONE (2026-12-10, 30B-A3B, quiet machine,
+    canary 3.36 ms)**: exact decode queue = **626 dispatches/token**
+    (AMG_DUMP_QUEUE, reconciled exactly: 97 rmsnorm + 72 gemv_q4_k_pre
+    [24 fallback layers × 3 q/k/v] + 24 gemv_qkv_pre + 48×6 attention
+    [qknorm_rope/kv_write/flash/o_acc/router/topk] + 48 gateup + 48
+    down [24 q6k + 24 q4k] + 48 combine + 1 lm head). Part bisection
+    (AMG_BATCH_PART, median of 3, 16-token runs): attention-only
+    5.15 ms/token, ffn-only 7.29 — the two sum to 12.44 vs 11.14 full,
+    i.e. the parts share ~1.3 ms/token of fixed per-token cost
+    (embedding + patch + submit latency), so attention GPU ≈ 3.9 ms +
+    MoE FFN ≈ 6.0 ms. ICB verdict re-confirmed same day: classic 83-92
+    tok/s vs ICB opt-in 48.7-48.9 (1.8× regression, matches the
+    2026-12-08 verdict). Remaining lever ranking: MoE FFN dominates
+    (6 ms); norm-fusion (item 9) attacks launch latency amortized
+    across the 626-dispatch queue; further attention gains are small
+    (3.9 ms is already flash-fused).
 
 Measurement discipline: one 30B process at a time, EVER; the selftest
 canary (~3.7 ms round-trip is THIS machine's healthy baseline; the 48-deep
